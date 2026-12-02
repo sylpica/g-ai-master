@@ -1,18 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppMode, AppState, CardDirection, CardGrade, ExamSession, Exercise, Flashcard, Lesson, Mode, Question, SyllabusNode } from './types';
-import { ALL_SYLLABUS, G_SYLLABUS, LITERACY_SYLLABUS, PASSPORT_SYLLABUS, SYLLABUS_VERIFIED_AT, PASSPORT_SYLLABUS_VERIFIED_AT, syllabusById } from './data/syllabus';
+import type { AppState, CardDirection, CardGrade, ExamSession, Flashcard, Lesson, Mode, Question, SyllabusNode } from './types';
+import { G_SYLLABUS, LITERACY_SYLLABUS, PASSPORT_SYLLABUS, SYLLABUS_VERIFIED_AT, PASSPORT_SYLLABUS_VERIFIED_AT, syllabusById } from './data/syllabus';
 import { publishedLessons } from './data/lessons';
 import { publishedQuestions } from './data/questions';
 import { publishedFlashcards } from './data/flashcards';
 import { LESSON_VISUAL_IDS } from './data/lessonVisuals';
 import { DETAIL_ILLUSTRATIONS, ILLUSTRATIONS } from './data/illustrations';
-import { CHATGPT_EXERCISES_BY_LESSON, CHATGPT_SYLLABUS } from './data/chatgpt';
 import { EXERCISES, MODEL_INFOS } from './data/exercises';
 import { NEWS_ITEMS, NEWS_LAST_ADDED } from './data/news';
 import { loadState, saveState, exportState, defaultState, salvageState, validateImport, clampGoal, BACKUP_KEY } from './lib/storage';
 import { judge, todayStr } from './lib/scoring';
 import { nextReview, dueCards } from './lib/review';
-import { nextCardReview, dueFlashcards, weakCardIds, cardStats, isAsciiTerm } from './lib/cards';
+import { nextCardReview, dueFlashcards, weakCardIds, cardStats } from './lib/cards';
 import { fieldStats, readiness, examSessionStats } from './lib/analysis';
 import { checkUpdate, BUNDLED_CONTENT_VERSION } from './lib/update';
 import { remainingSec as examRemainingSec, effectiveElapsedSec, isPaused } from './lib/exam';
@@ -22,22 +21,13 @@ import { LessonVisuals, TermText, useScrollTop, pct, chapterName } from './compo
 
 const EXAM_FULL_COUNT = 145;
 const EXAM_KIND_LABEL: Record<ExamSession['kind'], string> = { full: 'フル', short: '短縮', field: '分野別', custom: 'カスタム' };
-const MODE_LABEL: Record<AppMode, string> = { g: 'G検定', passport: '生成AIパスポート', literacy: 'AI教養', chatgpt: 'ChatGPT・Codex', all: '全統合' };
-const MODE_BUTTONS = Object.entries({ ...MODE_LABEL, g: 'G検定取得' }) as [AppMode, string][];
-const SYLLABUS_BY_MODE: Record<Mode, SyllabusNode[]> = { g: G_SYLLABUS, passport: PASSPORT_SYLLABUS, literacy: LITERACY_SYLLABUS, chatgpt: CHATGPT_SYLLABUS };
-const syllabusFor = (mode: AppMode) => (mode === 'all' ? ALL_SYLLABUS : SYLLABUS_BY_MODE[mode]);
-/** 表示モードにコンテンツが属するか（全統合では全モードが対象） */
-const inMode = (contentMode: Mode, selected: AppMode) => selected === 'all' || contentMode === selected;
+const MODE_LABEL: Record<Mode, string> = { g: 'G検定', literacy: 'AI教養', passport: '生成AIパスポート' };
+const syllabusFor = (m: Mode) => (m === 'g' ? G_SYLLABUS : m === 'passport' ? PASSPORT_SYLLABUS : LITERACY_SYLLABUS);
 /** 要点まとめPDFは配信経路の制約で Base64 テキストとして同梱し、開くときに復元して表示する */
-const SUMMARY_PDF_B64: Record<Mode, string[]> = {
-  g: [`${import.meta.env.BASE_URL}pdf64/g-summary.b64`],
-  passport: [`${import.meta.env.BASE_URL}pdf64/passport-summary.b64`],
-  literacy: [`${import.meta.env.BASE_URL}pdf64/literacy-summary.b64`],
-  // ChatGPT・Codex分はファイルが大きいため2ファイルに分割して同梱し、開くときに結合する
-  chatgpt: [
-    `${import.meta.env.BASE_URL}pdf64/chatgpt-summary-1.b64`,
-    `${import.meta.env.BASE_URL}pdf64/chatgpt-summary-2.b64`,
-  ],
+const SUMMARY_PDF_B64: Record<Mode, string> = {
+  g: `${import.meta.env.BASE_URL}pdf64/g-summary.b64`,
+  passport: `${import.meta.env.BASE_URL}pdf64/passport-summary.b64`,
+  literacy: `${import.meta.env.BASE_URL}pdf64/literacy-summary.b64`,
 };
 /** 同梱イメージ図（Base64）を復元して表示する画像。復元結果はモジュール内でキャッシュする */
 const bundledImageCache = new Map<string, Promise<string>>();
@@ -74,8 +64,7 @@ function LessonIllustration({ lessonId, variant = 'basic' }: { lessonId: string;
 const openSummaryPdf = async (mode: Mode) => {
   const w = window.open('', '_blank'); // ポップアップブロック回避のため先に空タブを開く
   try {
-    const parts = await Promise.all(SUMMARY_PDF_B64[mode].map(async (url) => (await (await fetch(url)).text())));
-    const text = parts.join('');
+    const text = await (await fetch(SUMMARY_PDF_B64[mode])).text();
     const bin = atob(text.replace(/\s+/g, ''));
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -85,7 +74,6 @@ const openSummaryPdf = async (mode: Mode) => {
 };
 /** 問題の解説に添える関連図表：その問題の概念に紐づく単語カードの教材の図表を優先し、なければ同章の教材の図表 */
 const explanationVisualIdsFor = (q: Question, cap: number): string[] => {
-  if (q.mode === 'chatgpt') return (LESSON_VISUAL_IDS[q.groupId] ?? []).slice(0, cap);
   const card = publishedFlashcards.find((c) => c.conceptId === q.id) ?? publishedFlashcards.find((c) => c.questionIds.includes(q.id));
   const ids: string[] = [];
   if (card?.lessonId) ids.push(...(LESSON_VISUAL_IDS[card.lessonId] ?? []));
@@ -95,11 +83,8 @@ const explanationVisualIdsFor = (q: Question, cap: number): string[] => {
   }
   return [...new Set(ids)].slice(0, cap);
 };
-const chatgptCardIds = new Set(publishedFlashcards.filter((card) => card.mode === 'chatgpt').map((card) => card.id));
-const chatgptQuestionIds = new Set(publishedQuestions.filter((question) => question.mode === 'chatgpt').map((question) => question.id));
-const hasMockExam = (mode: AppMode) => mode === 'g' || mode === 'passport';
-const lessonIndex = (mode: AppMode): Route => ({ name: mode === 'literacy' ? 'literacy' : 'lessons' });
-const exerciseIndex = (mode: AppMode): Route => mode === 'chatgpt' ? { name: 'lessons', exercisesOnly: true } : { name: 'literacy' };
+/** 試験対策モード（模試・到達判定を持つ）かどうか。AI教養のみ演習型で模試を持たない */
+const isExamMode = (m: Mode) => m !== 'literacy';
 const GRADE_LABEL: Record<CardGrade, string> = { known: '覚えた', fuzzy: 'あいまい', unknown: '覚えていない' };
 
 function download(name: string, text: string) {
@@ -141,45 +126,33 @@ export default function App() {
     if (state.contentVersion !== BUNDLED_CONTENT_VERSION) setState((s) => ({ ...s, contentVersion: BUNDLED_CONTENT_VERSION }));
   }, [state.contentVersion]);
 
-  // 初回は起動設定を使う。ChatGPT・Codexの学習画面を再読み込みする場合は現在のモードを復元する。
-  // 教材・単語帳への直接リンクでは、ページ内のハッシュ移動でも教材のモードを優先する。
+  // 起動時に最初に開くモード（設定）はマウント時に一度だけ適用する。教材・単語帳への深いリンクは、その内容のモードを優先する
   const startModeApplied = useRef(false);
   useEffect(() => {
-    const linked = route.name === 'lesson' ? publishedLessons.find((l) => l.id === route.id)
-      : route.name === 'card' ? publishedFlashcards.find((c) => c.id === route.id) : undefined;
-    const firstRoute = !startModeApplied.current;
+    if (startModeApplied.current) return;
     startModeApplied.current = true;
-    if (!firstRoute && !linked) return;
-    const saved = initial.current.state;
-    const reloading = (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.type === 'reload';
-    const target = linked?.mode ?? (reloading && route.name !== 'settings' && saved.mode === 'chatgpt' ? saved.mode : saved.settings.startMode);
-    // 全統合モードでは、教材・カードへのリンクで個別モードへ切り替えない
-    setState((s) => (s.mode === 'all' || s.mode === target ? s : { ...s, mode: target }));
-  }, [route]);
+    const linked = route.name === 'lesson' ? publishedLessons.find((l) => l.id === (route as { id: string }).id)
+      : route.name === 'card' ? publishedFlashcards.find((c) => c.id === (route as { id: string }).id) : undefined;
+    const target = linked ? linked.mode : initial.current.state.settings.startMode;
+    if (target && target !== initial.current.state.mode) setState((s) => ({ ...s, mode: target }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const upd = (fn: (s: AppState) => AppState) => setState((s) => fn(structuredClone(s)));
   const questions = publishedQuestions;
-  const modeQuestions = useMemo(() => questions.filter((x) => inMode(x.mode, state.mode)), [questions, state.mode]);
+  const modeQuestions = useMemo(() => questions.filter((x) => x.mode === state.mode), [questions, state.mode]);
   const modeQuestionIds = useMemo(() => new Set(modeQuestions.map((x) => x.id)), [modeQuestions]);
   const due = dueCards(state.review).filter((c) => modeQuestionIds.has(c.questionId));
-  const modeCards = useMemo(() => publishedFlashcards.filter((c) => inMode(c.mode, state.mode)), [state.mode]);
+  const modeCards = useMemo(() => publishedFlashcards.filter((c) => c.mode === state.mode), [state.mode]);
   const cardDue = dueFlashcards(state.cardReview).filter((c) => modeCards.some((x) => x.id === c.cardId));
   const modeAnswers = state.answers.filter((a) => modeQuestionIds.has(a.questionId));
-  const chatgptMode = state.mode === 'chatgpt';
-  const allMode = state.mode === 'all';
-  const currentCardReview = useMemo(() => Object.fromEntries(
-    Object.entries(state.cardReview).filter(([id]) => allMode || chatgptCardIds.has(id) === chatgptMode),
-  ), [state.cardReview, chatgptMode, allMode]);
-  const dailyAnswers = chatgptMode || allMode ? modeAnswers : state.answers.filter((a) => !chatgptQuestionIds.has(a.questionId));
   const stats = fieldStats(modeAnswers, questions);
-  const modeLessons = publishedLessons.filter((l) => inMode(l.mode, state.mode));
+  const modeLessons = publishedLessons.filter((l) => l.mode === state.mode);
   const modeLessonsDone = state.lessonsDone.filter((id) => modeLessons.some((l) => l.id === id));
   const syllabus = syllabusFor(state.mode);
-  const ready = readiness(modeAnswers, modeLessonsDone, modeLessons.length, hasMockExam(state.mode) ? state.exams.filter((e) => e.mode === state.mode) : [], questions, syllabus.length, Math.min(150, Math.ceil(modeQuestions.length / 2)));
-  const examMode = hasMockExam(state.mode);
-  const activeExam = examMode ? state.exams.find((e) => e.status === 'in-progress' && e.mode === state.mode) : undefined;
-  const modeExercises = state.mode === 'chatgpt' ? Object.values(CHATGPT_EXERCISES_BY_LESSON)
-    : state.mode === 'all' ? [...EXERCISES, ...Object.values(CHATGPT_EXERCISES_BY_LESSON)] : EXERCISES;
+  const ready = readiness(modeAnswers, modeLessonsDone, modeLessons.length, isExamMode(state.mode) ? state.exams.filter((e) => e.mode === state.mode) : [], questions, syllabus.length, Math.min(150, Math.ceil(modeQuestions.length / 2)));
+  const examMode = isExamMode(state.mode);
+  const activeExam = state.exams.find((e) => e.status === 'in-progress' && e.mode === state.mode);
   useScrollTop([route.name, route.name === 'lesson' || route.name === 'card' ? route.id : '']);
 
   /** 正誤は judge で同期判定し、UI・記録・復習へ同じ結果を渡す（非同期の状態更新からは結果を取り出さない） */
@@ -188,29 +161,32 @@ export default function App() {
     upd((s) => {
       const firstSeen = !s.answers.some((a) => a.questionId === q.id);
       s.answers.push({ questionId: q.id, selected, correct, at: new Date().toISOString(), seconds, firstSeen, context });
-      s.review[q.id] = nextReview(s.review[q.id], q.id, correct);
+      // 間違いの記憶ルール（2026-12-02 横展開）：誤答はどの文脈でも復習へ登録し間隔をリセットするが、
+      // 間隔が進むのは期限到来分の復習（context='review'）で正答したときだけ。演習・模試での解き直しの正答では
+      // 復習予定を進めたり消したりしない。復習予定の消去は設定からの初期化でのみ行われる。
+      if (!correct || context === 'review') s.review[q.id] = nextReview(s.review[q.id], q.id, correct);
       return s;
     });
     return correct;
   };
   const toggleBookmark = (key: string) => upd((s) => { s.bookmarks = s.bookmarks.includes(key) ? s.bookmarks.filter((b) => b !== key) : [...s.bookmarks, key]; return s; });
   const gradeCard = (cardId: string, grade: CardGrade) => upd((s) => { s.cardReview[cardId] = nextCardReview(s.cardReview[cardId], cardId, grade); return s; });
-  const setMode = (m: AppMode) => { upd((s) => { s.mode = m; return s; }); };
-  const openLesson = (id: string) => { const l = publishedLessons.find((x) => x.id === id); if (l && state.mode !== 'all' && l.mode !== state.mode) setMode(l.mode); nav({ name: 'lesson', id }); };
-  const openCard = (id: string) => { const c = publishedFlashcards.find((x) => x.id === id); if (c && state.mode !== 'all' && c.mode !== state.mode) setMode(c.mode); nav({ name: 'card', id }); };
+  const setMode = (m: Mode) => { upd((s) => { s.mode = m; return s; }); };
+  const openLesson = (id: string) => { const l = publishedLessons.find((x) => x.id === id); if (l && l.mode !== state.mode) setMode(l.mode); nav({ name: 'lesson', id }); };
+  const openCard = (id: string) => { const c = publishedFlashcards.find((x) => x.id === id); if (c && c.mode !== state.mode) setMode(c.mode); nav({ name: 'card', id }); };
   const practiceWith = (opts: { field?: string; text?: string; weak?: boolean }) => {
     try {
       if (opts.field) sessionStorage.setItem('g-ai:practiceField', opts.field); else sessionStorage.removeItem('g-ai:practiceField');
       if (opts.text) sessionStorage.setItem('g-ai:practiceText', opts.text); else sessionStorage.removeItem('g-ai:practiceText');
       if (opts.weak) sessionStorage.setItem('g-ai:practiceWeak', '1'); else sessionStorage.removeItem('g-ai:practiceWeak');
-      sessionStorage.removeItem(`g-ai:practice-session:${state.mode}:practice`); // 条件を指定して開くときは、前のセットではなく条件選択から始める
+      localStorage.removeItem(`g-ai:practice-session:${state.mode}:practice`); // 条件を指定して開くときは、前のセットではなく条件選択から始める
     } catch { /* 保存できなくても演習自体は開ける */ }
     nav({ name: 'practice' });
   };
 
   const navItems: { route: Route; label: string; badge?: number; match: string[] }[] = [
     { route: { name: 'home' }, label: 'ホーム', match: ['home'] },
-    { route: lessonIndex(state.mode), label: '教材', match: ['lessons', 'lesson', 'literacy', 'syllabus'] },
+    { route: examMode ? { name: 'lessons' } : { name: 'literacy' }, label: '教材', match: ['lessons', 'lesson', 'literacy', 'syllabus'] },
     { route: { name: 'cards' }, label: '単語帳', badge: cardDue.length || undefined, match: ['cards', 'card'] },
     { route: { name: 'practice' }, label: '演習', match: ['practice'] },
     ...(examMode ? [{ route: { name: 'exam' } as Route, label: '模試', match: ['exam'] }] : []),
@@ -227,10 +203,9 @@ export default function App() {
         <div className="top-in">
           <span className="logo">AI総合マスター</span>
           <div role="group" aria-label="学習モード" className="seg">
-            {MODE_BUTTONS.map(([mode, label]) => (
-              <button key={mode} className={state.mode === mode ? 'primary' : ''} aria-pressed={state.mode === mode}
-                onClick={() => { setMode(mode); nav({ name: 'home' }); }}>{label}</button>
-            ))}
+            <button className={state.mode === 'g' ? 'primary' : ''} aria-pressed={state.mode === 'g'} onClick={() => { setMode('g'); nav({ name: 'home' }); }}>G検定取得</button>
+            <button className={state.mode === 'passport' ? 'primary' : ''} aria-pressed={state.mode === 'passport'} onClick={() => { setMode('passport'); nav({ name: 'home' }); }}>生成AIパスポート</button>
+            <button className={state.mode === 'literacy' ? 'primary' : ''} aria-pressed={state.mode === 'literacy'} onClick={() => { setMode('literacy'); nav({ name: 'home' }); }}>AI教養</button>
           </div>
           <nav className="main" aria-label="主要メニュー" style={{ '--n': navItems.length } as React.CSSProperties}>
             {navItems.map((n) => (
@@ -259,26 +234,26 @@ export default function App() {
           <HomeView examMode={examMode} mode={state.mode} ready={ready} dueCount={due.length} cardDueCount={cardDue.length}
             lessonsDone={modeLessonsDone.length} lessonsTotal={modeLessons.length} answersCount={modeAnswers.length}
             examsSubmitted={state.exams.filter((e) => e.status === 'submitted' && e.mode === state.mode).length} activeExam={activeExam}
-            exercisesDone={modeExercises.filter((ex) => (state.exerciseChecks[ex.id]?.length ?? 0) > 0).length} exercisesTotal={modeExercises.length}
-            answers={dailyAnswers} dailyGoalMin={state.dailyGoalMin} stats={stats} contentVersion={state.contentVersion}
+            exercisesDone={Object.values(state.exerciseChecks).filter((v) => v.length > 0).length} exercisesTotal={EXERCISES.length}
+            answers={state.answers} dailyGoalMin={state.dailyGoalMin} stats={stats} contentVersion={state.contentVersion}
             lastUpdateCheck={state.lastUpdateCheck} nav={nav} />
         )}
-        {(route.name === 'lessons' || (route.name === 'literacy' && chatgptMode)) && (
-          <LessonsView mode={state.mode} exercisesOnly={route.name === 'lessons' && route.exercisesOnly && chatgptMode} state={state} onOpen={openLesson} upd={upd} onSyllabus={() => nav({ name: 'syllabus' })} onOpenCard={openCard} />
+        {(route.name === 'lessons' || (route.name === 'literacy' && false)) && (
+          <LessonsView mode={state.mode} state={state} onOpen={openLesson} upd={upd} onSyllabus={() => nav({ name: 'syllabus' })} />
         )}
         {route.name === 'lesson' && (lesson ? (
-          <LessonView lesson={lesson} state={state} onBack={() => nav(lessonIndex(lesson.mode))}
+          <LessonView lesson={lesson} state={state} onBack={() => nav(examMode ? { name: 'lessons' } : { name: 'literacy' })}
             onBookmark={() => toggleBookmark(`lesson:${lesson.id}`)}
             onDone={() => upd((s) => { if (!s.lessonsDone.includes(lesson.id)) s.lessonsDone.push(lesson.id); return s; })}
-            onOpenCard={openCard} onPracticeChapter={(sid) => practiceWith({ field: sid })} upd={upd} onSyllabus={() => nav({ name: 'syllabus' })} />
+            onOpenCard={openCard} onPracticeChapter={(sid) => practiceWith({ field: sid })} onSyllabus={() => nav({ name: 'syllabus' })} />
         ) : <p className="card">教材が見つかりませんでした。</p>)}
-        {route.name === 'syllabus' && <SyllabusView mode={state.mode} state={state} onOpenLesson={openLesson} onOpenCards={() => nav({ name: 'cards' })} onPracticeChapter={(sid) => practiceWith({ field: sid })} onOpenCard={openCard} />}
+        {route.name === 'syllabus' && <SyllabusView mode={state.mode} state={state} onOpenLesson={openLesson} onOpenCards={() => nav({ name: 'cards' })} onPracticeChapter={(sid) => practiceWith({ field: sid })} />}
         {route.name === 'practice' && (
           <PracticeView key={`practice-${state.mode}`} mode={state.mode} questions={modeQuestions} answers={modeAnswers}
             bookmarks={state.bookmarks} onBookmark={(id) => toggleBookmark(`q:${id}`)}
             onAnswer={(q, sel, sec) => recordAnswer(q, sel, sec, 'practice')}
             prefs={state.practicePrefs} onPrefs={(p) => upd((s) => { s.practicePrefs = p; return s; })}
-            onOpenLesson={openLesson} onOpenCard={openCard} />
+            onOpenLesson={openLesson} onOpenCard={openCard} onSuspend={() => nav({ name: 'home' })} />
         )}
         {route.name === 'review' && (
           <PracticeView key={`review-${state.mode}`} mode={state.mode} reviewMode
@@ -286,37 +261,35 @@ export default function App() {
             answers={modeAnswers} bookmarks={state.bookmarks} onBookmark={(id) => toggleBookmark(`q:${id}`)}
             onAnswer={(q, sel, sec) => recordAnswer(q, sel, sec, 'review')} onPracticeWrong={() => practiceWith({ weak: true })}
             prefs={state.practicePrefs} onPrefs={(p) => upd((s) => { s.practicePrefs = p; return s; })}
-            onOpenLesson={openLesson} onOpenCard={openCard} />
+            onOpenLesson={openLesson} onOpenCard={openCard} onSuspend={() => nav({ name: 'home' })} />
         )}
         {(route.name === 'cards' || route.name === 'card') && (
-          <FlashcardsView key={`cards-${state.mode}`} mode={state.mode} cards={modeCards} cardReview={currentCardReview}
+          <FlashcardsView key={`cards-${state.mode}`} mode={state.mode} cards={modeCards} cardReview={state.cardReview}
             bookmarks={state.bookmarks} onBookmark={(id) => toggleBookmark(`card:${id}`)} onGrade={gradeCard}
             direction={state.cardDirection} onDirection={(d) => upd((s) => { s.cardDirection = d; return s; })}
             focusCardId={route.name === 'card' ? route.id : undefined}
-            onOpenLesson={openLesson} onPracticeQuestion={(qid) => practiceWith({ text: qid })} onOpenCard={openCard} />
+            onOpenLesson={openLesson} onPracticeQuestion={(qid) => practiceWith({ text: qid })}
+            onSuspend={() => nav({ name: 'home' })} />
         )}
         {route.name === 'exam' && (examMode
-          ? <ExamView state={state} mode={state.mode} questions={modeQuestions} syllabus={syllabus} upd={upd} onOpenLesson={openLesson} onOpenCard={openCard} />
+          ? <ExamView state={state} mode={state.mode} questions={modeQuestions} syllabus={syllabus} upd={upd} onOpenLesson={openLesson} />
           : <p className="card">模擬試験は試験対策モード（G検定／生成AIパスポート）の機能です。</p>)}
         {route.name === 'analysis' && (
           <AnalysisView mode={state.mode} examMode={examMode} ready={ready} stats={stats} exams={state.exams} questions={questions}
-            cardReview={currentCardReview} cardsTotal={modeCards.length} nav={nav} onPracticeChapter={(sid) => practiceWith({ field: sid })} />
+            cardReview={state.cardReview} cardsTotal={modeCards.length} nav={nav} onPracticeChapter={(sid) => practiceWith({ field: sid })} />
         )}
-        {route.name === 'literacy' && !chatgptMode && (
-          <LiteracyView mode={state.mode} state={state} upd={upd} onOpenLesson={openLesson} onOpenCard={openCard} onSyllabus={() => nav({ name: 'syllabus' })} />
+        {route.name === 'literacy' && (
+          <LiteracyView mode={state.mode} state={state} upd={upd} onOpenLesson={openLesson} onSyllabus={() => nav({ name: 'syllabus' })} />
         )}
         {route.name === 'settings' && <SettingsView state={state} upd={upd} setState={setState} />}
-        <footer>{chatgptMode
-          ? 'ChatGPT・Codexの提供機能と利用条件は、各教材の公式資料を参照してください。'
-          : '本アプリはJDLA（日本ディープラーニング協会）およびGUGA（生成AI活用普及協会）の公式アプリではありません。試験制度とシラバスは各公式ページで最新の情報を確認してください。'}
-          学習記録はこのブラウザ内にのみ保存されます。</footer>
+        <footer>本アプリはJDLA（日本ディープラーニング協会）およびGUGA（生成AI活用普及協会）の公式アプリではありません。試験制度とシラバスは各公式ページで最新の情報を確認してください。学習記録はこのブラウザ内にのみ保存されます。</footer>
       </main>
     </>
   );
 }
 
 function HomeView(props: {
-  examMode: boolean; mode: AppMode; ready: ReturnType<typeof readiness>; dueCount: number; cardDueCount: number;
+  examMode: boolean; mode: Mode; ready: ReturnType<typeof readiness>; dueCount: number; cardDueCount: number;
   lessonsDone: number; lessonsTotal: number; answersCount: number; examsSubmitted: number; activeExam?: ExamSession;
   exercisesDone: number; exercisesTotal: number; answers: AppState['answers']; dailyGoalMin: number;
   stats: ReturnType<typeof fieldStats>; contentVersion: string; lastUpdateCheck?: AppState['lastUpdateCheck'];
@@ -330,12 +303,12 @@ function HomeView(props: {
       : props.cardDueCount > 0
         ? { title: `単語帳の復習が${props.cardDueCount}枚あります`, body: '期限の来たカードを確認しましょう。', label: '単語帳を開く', route: { name: 'cards' } as Route }
         : props.lessonsDone < props.lessonsTotal
-          ? { title: '教材の続きを学びましょう', body: `${MODE_LABEL[props.mode]}の教材 ${props.lessonsDone}／${props.lessonsTotal} 件が学習済みです。`, label: '教材を開く', route: lessonIndex(props.mode) }
+          ? { title: '教材の続きを学びましょう', body: `${MODE_LABEL[props.mode]}の教材 ${props.lessonsDone}／${props.lessonsTotal} 件が学習済みです。`, label: '教材を開く', route: (props.examMode ? { name: 'lessons' } : { name: 'literacy' }) as Route }
           : props.answersCount < 20
             ? { title: '演習でアウトプットしましょう', body: '教材は一通り学習済みです。演習で初見正答率を測りましょう。', label: '演習をはじめる', route: { name: 'practice' } as Route }
             : props.examMode
               ? { title: '模擬試験に挑戦しましょう', body: '本番形式で時間配分と弱点を確認できます。', label: '模擬試験を開く', route: { name: 'exam' } as Route }
-              : { title: '実践演習に取り組みましょう', body: '学んだ内容を実際の作業で試し、ルーブリックで自己評価します。', label: '実践演習を開く', route: exerciseIndex(props.mode) };
+              : { title: '実践演習に取り組みましょう', body: '学んだ内容を実際の作業で試し、ルーブリックで自己評価します。', label: '実践演習を開く', route: { name: 'literacy' } as Route };
   const today = todayStr();
   const todays = props.answers.filter((a) => todayStr(new Date(a.at)) === today);
   const min = Math.round(todays.reduce((acc, a) => acc + (a.seconds || 0), 0) / 60);
@@ -344,13 +317,13 @@ function HomeView(props: {
       <h1>{props.mode === 'g' ? 'G検定取得' : MODE_LABEL[props.mode]} ダッシュボード</h1>
       <div className="card next"><div><h2>{next.title}</h2><p>{next.body}</p></div><button className="primary touch" onClick={() => nav(next.route)}>{next.label}</button></div>
       <ol className="flow" aria-label="学習の流れ">
-        <li><button onClick={() => nav(lessonIndex(props.mode))}><b>教材</b><span>{props.lessonsDone}／{props.lessonsTotal}件</span></button></li>
+        <li><button onClick={() => nav(props.examMode ? { name: 'lessons' } : { name: 'literacy' })}><b>教材</b><span>{props.lessonsDone}／{props.lessonsTotal}件</span></button></li>
         <li><button onClick={() => nav({ name: 'cards' })}><b>単語帳</b><span>期限 {props.cardDueCount}枚</span></button></li>
         <li><button onClick={() => nav({ name: 'practice' })}><b>演習</b><span>回答 {props.answersCount}問</span></button></li>
         <li><button onClick={() => nav({ name: 'review' })}><b>復習</b><span>期限 {props.dueCount}問</span></button></li>
         {props.examMode
           ? <li><button onClick={() => nav({ name: 'exam' })}><b>模擬試験</b><span>提出 {props.examsSubmitted}回</span></button></li>
-          : <li><button onClick={() => nav(exerciseIndex(props.mode))}><b>実践演習</b><span>{props.exercisesDone}／{props.exercisesTotal}件</span></button></li>}
+          : <li><button onClick={() => nav({ name: 'literacy' })}><b>実践演習</b><span>{props.exercisesDone}／{props.exercisesTotal}件</span></button></li>}
       </ol>
       <div className="card">
         <div className="kpi">
@@ -379,52 +352,38 @@ function HomeView(props: {
   );
 }
 
-function SyllabusView({ mode, state, onOpenLesson, onOpenCards, onPracticeChapter, onOpenCard }: { mode: AppMode; state: AppState; onOpenLesson: (id: string) => void; onOpenCards: () => void; onPracticeChapter: (sid: string) => void; onOpenCard: (id: string) => void }) {
+function SyllabusView({ mode, state, onOpenLesson, onOpenCards, onPracticeChapter }: { mode: Mode; state: AppState; onOpenLesson: (id: string) => void; onOpenCards: () => void; onPracticeChapter: (sid: string) => void }) {
   const nodes = syllabusFor(mode);
-  const nodeCard = (node: SyllabusNode) => {
-    const lessons = publishedLessons.filter((l) => l.syllabusId === node.id);
-    const qCount = publishedQuestions.filter((q) => q.syllabusId === node.id).length;
-    const cCount = publishedFlashcards.filter((c) => c.syllabusId === node.id).length;
-    const actions = (
-      <p className="controls">
-        {lessons.map((l) => <button key={l.id} onClick={() => onOpenLesson(l.id)}>{node.mode !== 'chatgpt' && '教材：'}{l.title}{state.lessonsDone.includes(l.id) ? '（学習済み）' : ''}</button>)}
-        <button onClick={() => onPracticeChapter(node.id)}>演習（{qCount}問）</button>
-        <button onClick={onOpenCards}>単語帳（{cCount}枚）</button>
-      </p>
-    );
-    return node.mode === 'chatgpt' ? (
-      <details key={node.id} className="card chapter">
-        <summary>{node.chapter} <TermText text={node.title} onOpenCard={onOpenCard} prefer={node.mode} nested /></summary>
-        {actions}
-      </details>
-    ) : (
-      <div key={node.id} className="card">
-        <h2>{node.order}. {node.chapter}</h2>
-        <p className="small muted" style={{ margin: '2px 0 8px' }}><TermText text={node.title} onOpenCard={onOpenCard} prefer={node.mode} /></p>
-        {actions}
-      </div>
-    );
-  };
   return (
     <section><h1>シラバス（{MODE_LABEL[mode]}）</h1>
-      {mode !== 'chatgpt' && <p className="muted small">{mode === 'g' ? `公式シラバス：${SYLLABUS_VERIFIED_AT}確認` : mode === 'passport' ? `公式シラバス（2027年2月試験より適用）：${PASSPORT_SYLLABUS_VERIFIED_AT}確認` : mode === 'all' ? '全モードの学習項目' : 'AI教養の学習項目'}。章から教材・演習・単語帳へ進めます。</p>}
-      {mode === 'all' ? (
-        (['g', 'passport', 'literacy', 'chatgpt'] as Mode[]).map((m) => (
-          <div key={m}><h2>{MODE_LABEL[m]}</h2><div className="stack-list">{nodes.filter((n) => n.mode === m).map(nodeCard)}</div></div>
-        ))
-      ) : (
-        <div className="stack-list">{nodes.map(nodeCard)}</div>
-      )}
+      <p className="muted small">{mode === 'g' ? `公式シラバス：${SYLLABUS_VERIFIED_AT}確認` : mode === 'passport' ? `公式シラバス（2027年2月試験より適用）：${PASSPORT_SYLLABUS_VERIFIED_AT}確認` : 'AI教養の学習項目'}。章から教材・演習・単語帳へ進めます。</p>
+      <div className="stack-list">
+        {nodes.map((node) => {
+          const lessons = publishedLessons.filter((l) => l.syllabusId === node.id);
+          const qCount = publishedQuestions.filter((q) => q.syllabusId === node.id).length;
+          const cCount = publishedFlashcards.filter((c) => c.syllabusId === node.id).length;
+          return (
+            <div key={node.id} className="card">
+              <h2>{node.order}. {node.chapter}</h2>
+              <p className="small muted" style={{ margin: '2px 0 8px' }}>{node.title}</p>
+              <p className="controls">
+                {lessons.map((l) => <button key={l.id} onClick={() => onOpenLesson(l.id)}>教材：{l.title}{state.lessonsDone.includes(l.id) ? '（学習済み）' : ''}</button>)}
+                <button onClick={() => onPracticeChapter(node.id)}>演習（{qCount}問）</button>
+                <button onClick={onOpenCards}>単語帳（{cCount}枚）</button>
+              </p>
+            </div>
+          );
+        })}
+      </div>
     </section>
   );
 }
 
-function LessonsView({ mode, state, onOpen, upd, onSyllabus, exercisesOnly, onOpenCard }: { mode: AppMode; exercisesOnly?: boolean; state: AppState; onOpen: (id: string) => void; upd: (fn: (s: AppState) => AppState) => void; onSyllabus: () => void; onOpenCard: (id: string) => void }) {
+function LessonsView({ mode, state, onOpen, upd, onSyllabus }: { mode: Mode; state: AppState; onOpen: (id: string) => void; upd: (fn: (s: AppState) => AppState) => void; onSyllabus: () => void }) {
   const [q, setQ] = useState('');
   const [bmOnly, setBmOnly] = useState(false);
   const syllabus = syllabusFor(mode);
-  const lessons = publishedLessons.filter((l) => inMode(l.mode, mode)
-    && (!exercisesOnly || CHATGPT_EXERCISES_BY_LESSON[l.id])
+  const lessons = publishedLessons.filter((l) => l.mode === mode
     && (!q || l.title.includes(q) || l.keyPoints.some((k) => k.includes(q)) || l.basic.some((p) => p.includes(q)) || l.detail.some((p) => p.includes(q)) || (syllabusById(l.syllabusId)?.chapter.includes(q) ?? false))
     && (!bmOnly || state.bookmarks.includes(`lesson:${l.id}`)));
   const accByField = new Map<string, number>();
@@ -437,31 +396,22 @@ function LessonsView({ mode, state, onOpen, upd, onSyllabus, exercisesOnly, onOp
       ? [...syllabus].sort((a, b) => Number(chapterDone(a.id)) - Number(chapterDone(b.id)) || a.order - b.order)
       : syllabus;
   return (
-    <section><h1>{MODE_LABEL[mode]} {exercisesOnly ? '実践演習' : '教材'}</h1>
+    <section><h1>{MODE_LABEL[mode]} 教材</h1>
       <p className="controls"><label>検索 <input type="search" aria-label="教材を検索" value={q} onChange={(e) => setQ(e.target.value)} placeholder="用語・分野" /></label>{' '}
         <label><input type="checkbox" checked={bmOnly} onChange={(e) => setBmOnly(e.target.checked)} /> ブックマークのみ</label>{' '}
         <label>学習順序 <select value={state.settings.order} onChange={(e) => upd((s) => { s.settings.order = e.target.value as AppState['settings']['order']; return s; })}>
-          <option value="syllabus">{mode === 'chatgpt' ? '章順' : '公式シラバス順'}</option><option value="recommended">推奨順（未学習を前提順に）</option>
+          <option value="syllabus">公式シラバス順</option><option value="recommended">推奨順（未学習を前提順に）</option>
           <option value="weak">弱点優先（分析を参照）</option><option value="free">自由学習（前提表示なし）</option></select></label>{' '}
         <button onClick={onSyllabus}>シラバスで見る</button>{' '}
-        {mode !== 'all' && <button onClick={() => void openSummaryPdf(mode)}>要点まとめPDFを開く</button>}</p>
+        <button onClick={() => void openSummaryPdf(mode)}>要点まとめPDFを開く</button></p>
       {lessons.length === 0 && <p className="muted" role="status">該当する教材がありません。検索語や「ブックマークのみ」を変えてお試しください。</p>}
-      {mode === 'chatgpt' ? nodes.map((node) => {
-        const items = lessons.filter((lesson) => lesson.syllabusId === node.id).map((lesson) => ({ lesson, node }));
-        if (!items.length) return null;
-        return (
-          <details key={node.id} className="card chapter" open={Boolean(q || bmOnly)}>
-            <summary>{node.chapter} <TermText text={node.title} onOpenCard={onOpenCard} prefer={node.mode} nested /></summary>
-            <LessonList items={items} state={state} onOpen={onOpen} onOpenCard={onOpenCard} />
-          </details>
-        );
-      }) : <LessonList items={nodes.flatMap((node) => lessons.filter((l) => l.syllabusId === node.id).map((l) => ({ lesson: l, node })))}
-        state={state} onOpen={onOpen} showPrereq={order === 'recommended'} integrated={mode === 'all'} onOpenCard={onOpenCard} />}
+      <LessonList items={nodes.flatMap((node) => lessons.filter((l) => l.syllabusId === node.id).map((l) => ({ lesson: l, node })))}
+        state={state} onOpen={onOpen} showPrereq={order === 'recommended'} />
     </section>
   );
 }
 
-function LessonList({ items, state, onOpen, showPrereq, integrated, onOpenCard }: { items: { lesson: Lesson; node: SyllabusNode }[]; state: AppState; onOpen: (id: string) => void; showPrereq?: boolean; integrated?: boolean; onOpenCard: (id: string) => void }) {
+function LessonList({ items, state, onOpen, showPrereq }: { items: { lesson: Lesson; node: SyllabusNode }[]; state: AppState; onOpen: (id: string) => void; showPrereq?: boolean }) {
   return (
     <ul className="lesson-list">
       {items.map(({ lesson: l, node }) => {
@@ -469,8 +419,8 @@ function LessonList({ items, state, onOpen, showPrereq, integrated, onOpenCard }
         const bm = state.bookmarks.includes(`lesson:${l.id}`);
         return (
           <li key={l.id}><button className="lesson-row" onClick={() => onOpen(l.id)}>
-            {l.mode !== 'chatgpt' && !integrated && <span className="ln" aria-hidden="true">{node.order}</span>}
-            <span className="lt"><b>{l.title}</b>{(l.mode !== 'chatgpt' || integrated) && <small>{integrated ? `${MODE_LABEL[l.mode]}：${l.mode === 'chatgpt' ? `${node.chapter} ` : ''}` : ''}<TermText text={node.title} onOpenCard={onOpenCard} prefer={l.mode} nested /></small>}
+            <span className="ln" aria-hidden="true">{node.order}</span>
+            <span className="lt"><b>{l.title}</b><small>{node.title}</small>
               {showPrereq && node.prerequisites.length > 0 && <small>前提：{node.prerequisites.map((p) => syllabusById(p)?.chapter).join('、')}</small>}</span>
             <span className="lm">{bm && <span aria-label="ブックマーク済み">★</span>}{done && <span className="ok">学習済み</span>}</span>
           </button></li>
@@ -480,14 +430,15 @@ function LessonList({ items, state, onOpen, showPrereq, integrated, onOpenCard }
   );
 }
 
-function LessonView({ lesson, state, onDone, onBack, onBookmark, onOpenCard, onPracticeChapter, onSyllabus, upd }: {
-  lesson: Lesson; state: AppState; upd: (fn: (s: AppState) => AppState) => void; onDone: () => void; onBack: () => void; onBookmark: () => void;
+function LessonView({ lesson, state, onDone, onBack, onBookmark, onOpenCard, onPracticeChapter, onSyllabus }: {
+  lesson: Lesson; state: AppState; onDone: () => void; onBack: () => void; onBookmark: () => void;
   onOpenCard: (id: string) => void; onPracticeChapter: (sid: string) => void; onSyllabus: () => void;
 }) {
-  const exercise = CHATGPT_EXERCISES_BY_LESSON[lesson.id];
   const done = state.lessonsDone.includes(lesson.id);
   const bookmarked = state.bookmarks.includes(`lesson:${lesson.id}`);
   const chapterCards = publishedFlashcards.filter((c) => c.syllabusId === lesson.syllabusId);
+  const termsOf = (chapter: string) => publishedFlashcards.filter((c) => c.syllabusId === chapter).map((c) => ({ term: c.term, cardId: c.id, definition: c.definition }));
+  const terms = termsOf(lesson.syllabusId);
   const relatedQuestions = publishedQuestions.filter((q) => q.syllabusId === lesson.syllabusId).length;
   const [tab, setTab] = useState<'key' | 'basic' | 'detail'>('key');
   useEffect(() => { setTab('key'); }, [lesson.id]);
@@ -505,26 +456,26 @@ function LessonView({ lesson, state, onDone, onBack, onBookmark, onOpenCard, onP
       <div id="lesson-pane" role="tabpanel" aria-labelledby={`lesson-tab-${tab}`}>
         {tab === 'key' && (
           <div className="card keypoints">
-            <ul>{lesson.keyPoints.map((k) => <li key={k}><TermText text={k} onOpenCard={onOpenCard} prefer={lesson.mode} /></li>)}</ul>
-            <LessonVisuals ids={LESSON_VISUAL_IDS[lesson.id] ?? lesson.visualIds} onOpenCard={onOpenCard} prefer={lesson.mode} />
+            <ul>{lesson.keyPoints.map((k) => <li key={k}>{k}</li>)}</ul>
+            <LessonVisuals ids={LESSON_VISUAL_IDS[lesson.id] ?? lesson.visualIds} />
           </div>
         )}
         {tab === 'basic' && (
           <div className="card">
             {lesson.basic.map((p, i) => (
               <React.Fragment key={i}>
-                <p><TermText text={p} onOpenCard={onOpenCard} prefer={lesson.mode} /></p>
+                <p><TermText text={p} terms={terms} onOpenCard={onOpenCard} /></p>
                 {ILLUSTRATIONS[lesson.id]?.after === i && <LessonIllustration lessonId={lesson.id} />}
               </React.Fragment>
             ))}
-            <h3>よくある誤解</h3><ul>{lesson.pitfalls.map((k) => <li key={k}><TermText text={k} onOpenCard={onOpenCard} prefer={lesson.mode} /></li>)}</ul>
+            <h3>よくある誤解</h3><ul>{lesson.pitfalls.map((k) => <li key={k}>{k}</li>)}</ul>
           </div>
         )}
         {tab === 'detail' && (
           <div className="card">
             {lesson.detail.map((p, i) => (
               <React.Fragment key={i}>
-                <p><TermText text={p} onOpenCard={onOpenCard} prefer={lesson.mode} /></p>
+                <p><TermText text={p} terms={terms} onOpenCard={onOpenCard} /></p>
                 {DETAIL_ILLUSTRATIONS[lesson.id]?.after === i && <LessonIllustration lessonId={lesson.id} variant="detail" />}
               </React.Fragment>
             ))}
@@ -546,7 +497,6 @@ function LessonView({ lesson, state, onDone, onBack, onBookmark, onOpenCard, onP
           </details>
         )}
       </div>
-      {exercise && <ExerciseCard exercise={exercise} checked={state.exerciseChecks[exercise.id] ?? []} upd={upd} inline onOpenCard={onOpenCard} />}
     </article>
   );
 }
@@ -562,11 +512,12 @@ interface PracticeSession {
 }
 
 function PracticeView(props: {
-  mode: AppMode; questions: Question[]; answers: AppState['answers']; reviewMode?: boolean;
+  mode: Mode; questions: Question[]; answers: AppState['answers']; reviewMode?: boolean;
   bookmarks: string[]; onBookmark: (id: string) => void;
   onAnswer: (q: Question, sel: number[], sec: number) => boolean;
   prefs: AppState['practicePrefs']; onPrefs: (p: AppState['practicePrefs']) => void;
   onOpenLesson: (id: string) => void; onOpenCard: (id: string) => void; onPracticeWrong?: () => void;
+  onSuspend?: () => void;
 }) {
   const reviewMode = !!props.reviewMode;
   // 復習は開いた時点の期限到来分で固定する（回答で期限が動いても表示中の問題が差し替わらないように）
@@ -583,7 +534,7 @@ function PracticeView(props: {
   const [shuffleC, setShuffleC] = useState(props.prefs.shuffleChoices);
   const [session, setSession] = useState<PracticeSession | null>(() => {
     try {
-      const raw = sessionStorage.getItem(storageKey);
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return null;
       const s = JSON.parse(raw) as PracticeSession;
       if (!Array.isArray(s.ids) || s.ids.some((id) => !livePool.some((q) => q.id === id))) return null;
@@ -592,8 +543,10 @@ function PracticeView(props: {
   });
   const [sel, setSel] = useState<number[]>([]);
   const [startedAt, setStartedAt] = useState(Date.now());
+  const [resultFilter, setResultFilter] = useState<'all' | 'correct' | 'wrong' | 'unanswered' | 'saved'>('all');
   const answeringRef = useRef<string | null>(null); // 即時判定の二重記録防止（フックは早期returnより前で宣言する）
-  useEffect(() => { try { if (session) sessionStorage.setItem(storageKey, JSON.stringify(session)); else sessionStorage.removeItem(storageKey); } catch { /* 保存できなくても演習は続行できる */ } }, [session, storageKey]);
+  // セッションは localStorage に保存し、リロードだけでなくブラウザ再起動後も自動で再開できるようにする（2026-12-02 横展開）
+  useEffect(() => { try { if (session) localStorage.setItem(storageKey, JSON.stringify(session)); else localStorage.removeItem(storageKey); } catch { /* 保存できなくても演習は続行できる */ } }, [session, storageKey]);
   useEffect(() => { setSel([]); setStartedAt(Date.now()); }, [session?.pos, session?.ids]);
 
   const answeredIds = useMemo(() => new Set(props.answers.map((a) => a.questionId)), [props.answers]);
@@ -664,6 +617,20 @@ function PracticeView(props: {
   const doneCount = Object.keys(session.answered).length;
   const correctCount = Object.values(session.answered).filter((a) => a.correct).length;
   if (!q) {
+    // 結果画面（2026-12-02 横展開）：その回の全問題を状態タグ付きで一覧し、正解／不正解／未回答／ブックマークで絞り込める。
+    // 各行を開くと自分の回答・正答・解説で見直せる。
+    type RowStatus = 'correct' | 'wrong' | 'unanswered';
+    const rows = session.ids.map((id) => {
+      const qq = byId(id);
+      const ans = session.answered[id];
+      const status: RowStatus = !ans ? 'unanswered' : ans.correct ? 'correct' : 'wrong';
+      return { qq, ans, status, saved: props.bookmarks.includes(`q:${id}`) };
+    }).filter((r) => r.qq);
+    const countOf = (f: typeof resultFilter) => f === 'all' ? rows.length
+      : f === 'saved' ? rows.filter((r) => r.saved).length
+        : rows.filter((r) => r.status === f).length;
+    const visible = rows.filter((r) => resultFilter === 'all' ? true : resultFilter === 'saved' ? r.saved : r.status === resultFilter);
+    const STATUS_LABEL: Record<RowStatus, string> = { correct: '正解', wrong: '不正解', unanswered: '未回答' };
     return (
       <section><h1>{reviewMode ? '今日の復習' : '演習'}</h1>
         <div className="card"><h2>このセットを終えました</h2>
@@ -672,6 +639,24 @@ function PracticeView(props: {
             <button className="primary touch" onClick={() => { endSession(); }}>条件を変えてもう一度</button>
             <button className="touch" onClick={() => startSession(true)}>同じ条件で再シャッフル</button>
           </p>
+          <p className="controls" role="group" aria-label="結果の絞り込み">
+            {([['all', 'すべて'], ['correct', '正解'], ['wrong', '不正解'], ['unanswered', '未回答'], ['saved', 'ブックマーク']] as const).map(([f, label]) => (
+              <button key={f} aria-pressed={resultFilter === f} className={resultFilter === f ? 'primary' : ''} onClick={() => setResultFilter(f)}>{label}（{countOf(f)}）</button>
+            ))}
+          </p>
+          {visible.length === 0 && <p className="muted" role="status">この絞り込みに該当する問題はありません。</p>}
+          <div className="stack-list">
+            {visible.map(({ qq, ans, status, saved }) => (
+              <details key={qq!.id} className="card">
+                <summary>{status === 'correct' ? '○' : status === 'wrong' ? '×' : '－'} {qq!.stem} <span className="muted small">[{STATUS_LABEL[status]}]{saved ? ' ★' : ''}／{chapterName(qq!.syllabusId)}</span></summary>
+                <ul>{qq!.choices.map((c, ci) => (
+                  <li key={ci}><b>{String.fromCharCode(65 + ci)}.</b> {c}{qq!.answer.includes(ci) ? '（正答）' : ''}{ans?.selected.includes(ci) ? '（あなたの回答）' : ''}<br /><span className="muted small">{qq!.choiceReasons[ci]}</span></li>
+                ))}</ul>
+                <h3>基礎解説</h3><p>{qq!.basic}</p>
+                <h3>詳細解説</h3><p>{qq!.detail}</p>
+              </details>
+            ))}
+          </div>
         </div>
       </section>
     );
@@ -680,7 +665,7 @@ function PracticeView(props: {
   const result = session.answered[q.id];
   const bookmarked = props.bookmarks.includes(`q:${q.id}`);
   const relatedCard = publishedFlashcards.find((c) => c.conceptId === q.id) ?? publishedFlashcards.find((c) => c.questionIds.includes(q.id));
-  const relatedLesson = publishedLessons.find((l) => q.mode === 'chatgpt' ? l.id === q.groupId : l.syllabusId === q.syllabusId && l.mode === q.mode);
+  const relatedLesson = publishedLessons.find((l) => l.syllabusId === q.syllabusId && l.mode === q.mode);
   const explanationVisualIds = explanationVisualIdsFor(q, 2);
   const answerWith = (origSel: number[]) => {
     if (answeringRef.current === q.id) return; // 即時判定の二重記録を防ぐ
@@ -690,35 +675,40 @@ function PracticeView(props: {
   };
   const toggle = (dispIdx: number) => {
     if (result) return;
-    if (q.type === 'multi') { setSel((s) => (s.includes(dispIdx) ? s.filter((x) => x !== dispIdx) : [...s, dispIdx])); return; }
+    if (q.type === 'multi') {
+      const next = sel.includes(dispIdx) ? sel.filter((x) => x !== dispIdx) : [...sel, dispIdx];
+      setSel(next);
+      // 複数選択も即時判定：「回答する」を挟まず、正解の個数ぶん選んだ瞬間に判定する（2026-12-02 横展開）
+      if (next.length === q.answer.length) answerWith(next.map((d) => perm[d]).sort((a, b) => a - b));
+      return;
+    }
     // 単一選択・正誤判定は、選んだ瞬間に答えと解説を表示する
     setSel([dispIdx]);
     answerWith([perm[dispIdx]]);
   };
-  const answerNow = () => answerWith(sel.map((d) => perm[d]).sort((a, b) => a - b));
   return (
     <section><h1>{reviewMode ? '今日の復習' : '演習'}</h1>
       <div className="card" key={q.id}>
-        <p className="muted meta">{props.mode === 'all' ? `${MODE_LABEL[q.mode]}／` : ''}{chapterName(q.syllabusId)}／難易度{q.difficulty}{q.type === 'multi' ? '／複数選択' : q.type === 'truefalse' ? '／正誤判定' : ''}
+        <p className="muted meta">{chapterName(q.syllabusId)}／難易度{q.difficulty}{q.type === 'multi' ? '／複数選択' : q.type === 'truefalse' ? '／正誤判定' : ''}
           <span><button type="button" className="bm" aria-pressed={bookmarked} onClick={() => props.onBookmark(q.id)}>{bookmarked ? '★ 保存済み' : '☆ 保存'}</button>{doneCount}／{session.ids.length}問</span></p>
         <div className="bar" role="progressbar" aria-valuenow={Math.round((doneCount / session.ids.length) * 100)} aria-valuemin={0} aria-valuemax={100} aria-label="このセットの進捗" style={{ margin: '0 0 10px' }}><i style={{ width: `${(doneCount / session.ids.length) * 100}%` }} /></div>
-        <fieldset style={{ border: 0, padding: 0, margin: 0 }}><legend><h2 style={{ display: 'inline' }}><TermText text={q.stem} onOpenCard={props.onOpenCard} prefer={q.mode} /></h2></legend>
+        <fieldset style={{ border: 0, padding: 0, margin: 0 }}><legend><h2 style={{ display: 'inline' }}>{q.stem}</h2></legend>
           {perm.map((origIdx, dispIdx) => (
             <button key={dispIdx} className={`choice touch ${sel.includes(dispIdx) || result?.selected.includes(origIdx) ? 'sel' : ''} ${result && q.answer.includes(origIdx) ? 'right' : ''} ${result && !result.correct && result.selected.includes(origIdx) && !q.answer.includes(origIdx) ? 'wrong' : ''}`}
-              aria-pressed={sel.includes(dispIdx) || !!result?.selected.includes(origIdx)} aria-disabled={!!result} aria-label={q.choices[origIdx]} onClick={() => toggle(dispIdx)}>
-              <span className="ctext"><TermText text={q.choices[origIdx]} onOpenCard={props.onOpenCard} prefer={q.mode} nested markOnly={!result} />{result && <small className="reason">{q.answer.includes(origIdx) ? '正答：' : ''}<TermText text={q.choiceReasons[origIdx]} onOpenCard={props.onOpenCard} prefer={q.mode} nested /></small>}</span></button>
+              aria-pressed={sel.includes(dispIdx) || !!result?.selected.includes(origIdx)} aria-disabled={!!result} onClick={() => toggle(dispIdx)}>
+              <span className="ctext">{q.choices[origIdx]}{result && <small className="reason">{q.answer.includes(origIdx) ? '正答：' : ''}{q.choiceReasons[origIdx]}</small>}</span></button>
           ))}</fieldset>
         {!result ? (
-          q.type === 'multi' ? <button className="primary touch" disabled={sel.length === 0} onClick={answerNow}>回答する</button> : null
+          q.type === 'multi' ? <p className="muted small" role="status">複数選択：正解の個数（{q.answer.length}つ）ぶん選ぶと、その場で判定します（現在 {sel.length}／{q.answer.length}）</p> : null
         ) : (
           <div role="status">
             <div className="fb" ref={(el) => { if (el && el.dataset.shown !== q.id) { el.dataset.shown = q.id; el.scrollIntoView({ block: 'nearest' }); } }}>
               <p className={result.correct ? 'ok' : 'bad'}><b>{result.correct ? '正解です。' : '不正解です。'}</b></p>
               <button className="primary touch" onClick={() => setSession((s) => (s ? { ...s, pos: s.pos + 1 } : s))}>{session.pos + 1 >= session.ids.length ? '結果を見る' : '次の問題'}</button>
             </div>
-            <h3>基礎解説</h3><p><TermText text={q.basic} onOpenCard={props.onOpenCard} prefer={q.mode} /></p>
-            <h3>詳細解説</h3><p><TermText text={q.detail} onOpenCard={props.onOpenCard} prefer={q.mode} /></p>
-            {explanationVisualIds.length > 0 && <><h3>関連図表</h3><LessonVisuals ids={explanationVisualIds} onOpenCard={props.onOpenCard} prefer={q.mode} /></>}
+            <h3>基礎解説</h3><p>{q.basic}</p>
+            <h3>詳細解説</h3><p>{q.detail}</p>
+            {explanationVisualIds.length > 0 && <><h3>関連図表</h3><LessonVisuals ids={explanationVisualIds} /></>}
             <p className="controls">
               <button aria-pressed={bookmarked} onClick={() => props.onBookmark(q.id)}>{bookmarked ? '★ 保存済み' : '☆ この問題を保存'}</button>
               {relatedLesson && <button onClick={() => props.onOpenLesson(relatedLesson.id)}>教材に戻る</button>}
@@ -729,6 +719,7 @@ function PracticeView(props: {
         )}
         <p className="controls" style={{ marginTop: 10 }}>
           <button disabled={session.pos === 0} onClick={() => setSession((s) => (s ? { ...s, pos: s.pos - 1 } : s))}>前の問題</button>
+          {props.onSuspend && <button onClick={props.onSuspend}>中断する</button>}
           <button onClick={endSession}>セッションを終了</button>
         </p>
       </div>
@@ -754,27 +745,30 @@ function maskTerm(text: string, card: Flashcard): string {
 }
 
 function FlashcardsView(props: {
-  mode: AppMode; cards: Flashcard[]; cardReview: AppState['cardReview'];
+  mode: Mode; cards: Flashcard[]; cardReview: AppState['cardReview'];
   bookmarks: string[]; onBookmark: (id: string) => void; onGrade: (id: string, g: CardGrade) => void;
   direction: CardDirection; onDirection: (d: CardDirection) => void;
-  focusCardId?: string; onOpenLesson: (id: string) => void; onPracticeQuestion: (qid: string) => void; onOpenCard: (id: string) => void;
+  focusCardId?: string; onOpenLesson: (id: string) => void; onPracticeQuestion: (qid: string) => void;
+  onSuspend?: () => void;
 }) {
   const storageKey = `g-ai:card-session:${props.mode}`;
-  const [poolKind, setPoolKind] = useState<'all' | 'chapter' | 'new' | 'weak' | 'due' | 'saved' | 'ascii'>('all');
+  const [poolKind, setPoolKind] = useState<'all' | 'chapter' | 'new' | 'weak' | 'due' | 'saved'>('all');
   const [chapter, setChapter] = useState('all');
   const [shuffleOn, setShuffleOn] = useState(true);
   const [browse, setBrowse] = useState(false);
   const swipeRef = useRef<{ x: number; y: number; swiped: boolean }>({ x: 0, y: 0, swiped: false }); // フックは早期returnより前で宣言する
   const [session, setSession] = useState<CardSession | null>(() => {
     try {
-      const raw = sessionStorage.getItem(storageKey);
+      const raw = localStorage.getItem(storageKey);
       if (!raw) return null;
       const s = JSON.parse(raw) as CardSession;
       if (!Array.isArray(s.ids) || s.ids.some((id) => !props.cards.some((c) => c.id === id))) return null;
       return s;
     } catch { return null; }
   });
-  useEffect(() => { try { if (session) sessionStorage.setItem(storageKey, JSON.stringify(session)); else sessionStorage.removeItem(storageKey); } catch { /* 保存できなくても学習は続行できる */ } }, [session, storageKey]);
+  const [browseFilter, setBrowseFilter] = useState<'all' | 'saved' | 'unrated' | CardGrade>('all');
+  // セッションは localStorage に保存し、リロードだけでなくブラウザ再起動後も自動で再開できるようにする（2026-12-02 横展開）
+  useEffect(() => { try { if (session) localStorage.setItem(storageKey, JSON.stringify(session)); else localStorage.removeItem(storageKey); } catch { /* 保存できなくても学習は続行できる */ } }, [session, storageKey]);
 
   const weak = useMemo(() => weakCardIds(props.cardReview), [props.cardReview]);
   const dueIds = useMemo(() => new Set(dueFlashcards(props.cardReview).map((c) => c.cardId)), [props.cardReview]);
@@ -784,8 +778,7 @@ function FlashcardsView(props: {
         : poolKind === 'new' ? !props.cardReview[c.id]
           : poolKind === 'weak' ? weak.has(c.id)
             : poolKind === 'due' ? dueIds.has(c.id)
-              : poolKind === 'ascii' ? isAsciiTerm(c.term)
-                : props.bookmarks.includes(`card:${c.id}`)), [props.cards, poolKind, chapter, props.cardReview, weak, dueIds, props.bookmarks]);
+              : props.bookmarks.includes(`card:${c.id}`)), [props.cards, poolKind, chapter, props.cardReview, weak, dueIds, props.bookmarks]);
   const chapters = [...new Set(props.cards.map((c) => c.syllabusId))];
   const stats = cardStats(props.cardReview, props.cards.length);
 
@@ -822,9 +815,9 @@ function FlashcardsView(props: {
           <p className="controls">
             <label>絞り込み <select value={poolKind} onChange={(e) => setPoolKind(e.target.value as typeof poolKind)}>
               <option value="all">全件</option><option value="chapter">章別</option><option value="new">未学習</option>
-              <option value="weak">苦手</option><option value="due">期限到来</option><option value="saved">ブックマークのみ</option><option value="ascii">英字のみ</option></select></label>
+              <option value="weak">苦手</option><option value="due">期限到来</option><option value="saved">ブックマークのみ</option></select></label>
             {poolKind === 'chapter' && <label>章 <select value={chapter} onChange={(e) => setChapter(e.target.value)}>
-              <option value="all">全章</option>{chapters.map((f) => <option key={f} value={f}>{props.mode === 'all' ? `${MODE_LABEL[syllabusById(f)?.mode ?? 'g']}：${chapterName(f)}` : chapterName(f)}</option>)}</select></label>}
+              <option value="all">全章</option>{chapters.map((f) => <option key={f} value={f}>{chapterName(f)}</option>)}</select></label>}
             <label><input type="checkbox" checked={shuffleOn} onChange={(e) => setShuffleOn(e.target.checked)} /> シャッフル</label>
           </p>
           <p>対象は{pool.length}枚です。</p>
@@ -834,16 +827,29 @@ function FlashcardsView(props: {
           </p>
           {pool.length === 0 && <p className="muted" role="status">対象のカードがありません。絞り込みを変えてください。</p>}
           {browse && (
-            <ul className="card-list">
-              {pool.map((c) => (
-                <li key={c.id}>
-                  <button className="card-row" onClick={() => start(pool.map((x) => x.id), pool.findIndex((x) => x.id === c.id), true)}>
-                    <b>{c.term}</b><small>{props.mode === 'all' ? `${MODE_LABEL[c.mode]}／` : ''}{chapterName(c.syllabusId)}{props.cardReview[c.id]?.lastGrade ? `／${GRADE_LABEL[props.cardReview[c.id].lastGrade!]}` : ''}</small>
-                  </button>
-                  <button className="bm" aria-pressed={props.bookmarks.includes(`card:${c.id}`)} aria-label={`${c.term}をブックマーク`} onClick={() => props.onBookmark(c.id)}>{props.bookmarks.includes(`card:${c.id}`) ? '★' : '☆'}</button>
-                </li>
-              ))}
-            </ul>
+            <>
+              {/* 用語集としての絞り込み（2026-12-02 横展開）：自己評価とブックマークは単語帳セッションと共通の記録を使う */}
+              <p className="controls">
+                <label>一覧の絞り込み <select value={browseFilter} onChange={(e) => setBrowseFilter(e.target.value as typeof browseFilter)} aria-label="一覧を自己評価・ブックマークで絞り込む">
+                  <option value="all">すべて</option><option value="saved">ブックマーク</option>
+                  <option value="known">覚えた</option><option value="fuzzy">あいまい</option><option value="unknown">覚えていない</option>
+                  <option value="unrated">未評価</option></select></label>
+              </p>
+              <ul className="card-list">
+                {pool.filter((c) => browseFilter === 'all' ? true
+                  : browseFilter === 'saved' ? props.bookmarks.includes(`card:${c.id}`)
+                    : browseFilter === 'unrated' ? !props.cardReview[c.id]
+                      : props.cardReview[c.id]?.lastGrade === browseFilter).map((c) => (
+                  <li key={c.id}>
+                    <button className="card-row" onClick={() => start(pool.map((x) => x.id), pool.findIndex((x) => x.id === c.id), true)}>
+                      <b>{c.term}</b><small>{chapterName(c.syllabusId)}{props.cardReview[c.id]?.lastGrade ? `／${GRADE_LABEL[props.cardReview[c.id].lastGrade!]}` : '／未評価'}</small>
+                      <span className="small-def">{c.definition}</span>
+                    </button>
+                    <button className="bm" aria-pressed={props.bookmarks.includes(`card:${c.id}`)} aria-label={`${c.term}をブックマーク`} onClick={() => props.onBookmark(c.id)}>{props.bookmarks.includes(`card:${c.id}`) ? '★' : '☆'}</button>
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
           <p className="muted small">向きと出題順はセッション開始時点で固定されます。途中で画面を離れても、同じ端末では続きから再開できます。</p>
         </div>
@@ -863,18 +869,35 @@ function FlashcardsView(props: {
             <button className="touch" onClick={() => setSession({ ...session, pos: 0, flipped: false, graded: {} })}>同じ順でもう一周</button>
             <button className="touch" onClick={() => setSession({ ...session, ids: shuffled(session.ids, mulberry32(randomSeed())), pos: 0, flipped: false, graded: {} })}>再シャッフルしてもう一周</button>
           </p>
+          {/* 結果一覧（2026-12-02 横展開）：用語ごとに自己評価と定義を並べ、終了直後にまとめて見直せるようにする */}
+          <ul className="card-list">
+            {session.ids.map((id) => {
+              const c = props.cards.find((x) => x.id === id);
+              if (!c) return null;
+              const g = session.graded[id];
+              return (
+                <li key={id}>
+                  <div className="card-row">
+                    <b>{c.term}</b>
+                    <small>{chapterName(c.syllabusId)}／{g ? GRADE_LABEL[g] : '未評価'}{props.bookmarks.includes(`card:${id}`) ? '／★ ブックマーク' : ''}</small>
+                    <span className="small-def">{c.definition}</span>
+                  </div>
+                  <button className="bm" aria-pressed={props.bookmarks.includes(`card:${id}`)} aria-label={`${c.term}をブックマーク`} onClick={() => props.onBookmark(id)}>{props.bookmarks.includes(`card:${id}`) ? '★' : '☆'}</button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       </section>
     );
   }
   const bookmarked = props.bookmarks.includes(`card:${card.id}`);
-  const ct = (text: string) => <TermText text={text} onOpenCard={props.onOpenCard} prefer={card.mode} nested excludeId={card.id} />;
   const front = session.direction === 'term-first'
     ? <><span className="card-term">{card.term}</span>{card.aliases?.length ? <span className="card-alias">{card.aliases.join('／')}</span> : null}</>
-    : <span className="card-def">{ct(maskTerm(card.reversePrompt ?? card.definition, card))}</span>;
+    : <span className="card-def">{maskTerm(card.reversePrompt ?? card.definition, card)}</span>;
   const back = session.direction === 'term-first'
-    ? <><span className="card-def">{ct(card.definition)}</span>{card.example && <span className="card-note">例：{ct(card.example)}</span>}{card.confusion && <span className="card-note">混同注意：{ct(card.confusion)}</span>}</>
-    : <><span className="card-term">{card.term}</span>{card.aliases?.length ? <span className="card-alias">{card.aliases.join('／')}</span> : null}<span className="card-def small-def">{ct(card.definition)}</span>{card.example && <span className="card-note">例：{ct(card.example)}</span>}{card.confusion && <span className="card-note">混同注意：{ct(card.confusion)}</span>}</>;
+    ? <><span className="card-def">{card.definition}</span>{card.example && <span className="card-note">例：{card.example}</span>}{card.confusion && <span className="card-note">混同注意：{card.confusion}</span>}</>
+    : <><span className="card-term">{card.term}</span>{card.aliases?.length ? <span className="card-alias">{card.aliases.join('／')}</span> : null}<span className="card-def small-def">{card.definition}</span>{card.example && <span className="card-note">例：{card.example}</span>}{card.confusion && <span className="card-note">混同注意：{card.confusion}</span>}</>;
   const goNext = () => setSession((s) => (s && s.pos + 1 < s.ids.length ? { ...s, pos: s.pos + 1, flipped: false } : s));
   const goPrev = () => setSession((s) => (s && s.pos > 0 ? { ...s, pos: s.pos - 1, flipped: false } : s));
   // スワイプで前後のカードへ（左スワイプ=次へ／右スワイプ=前へ）。タップ（裏返し）と誤認しないよう移動量で判定する
@@ -898,7 +921,7 @@ function FlashcardsView(props: {
   return (
     <section><h1>単語帳（{MODE_LABEL[props.mode]}）</h1>
       <div className="card flashcard">
-        <p className="muted meta">{props.mode === 'all' ? `${MODE_LABEL[card.mode]}／` : ''}{chapterName(card.syllabusId)}／難易度{card.difficulty}／{session.direction === 'term-first' ? '用語 → 意味' : '意味 → 用語'}
+        <p className="muted meta">{chapterName(card.syllabusId)}／難易度{card.difficulty}／{session.direction === 'term-first' ? '用語 → 意味' : '意味 → 用語'}
           <span><button type="button" className="bm" aria-pressed={bookmarked} onClick={() => props.onBookmark(card.id)}>{bookmarked ? '★ 保存済み' : '☆ 保存'}</button>{session.pos + 1}／{session.ids.length}枚</span></p>
         <div className="bar" role="progressbar" aria-valuenow={Math.round((gradedCount / session.ids.length) * 100)} aria-valuemin={0} aria-valuemax={100} aria-label="単語帳の進捗" style={{ margin: '0 0 10px' }}><i style={{ width: `${(gradedCount / session.ids.length) * 100}%` }} /></div>
         <button type="button" className={`flash-face ${session.flipped ? 'back' : 'front'}`} aria-label={session.flipped ? 'カードの裏面（タップで表面に戻す。左右スワイプで前後のカードへ）' : 'カードの表面（タップで裏返す。左右スワイプで前後のカードへ）'} onClick={flip} onPointerDown={onFacePointerDown} onPointerUp={onFacePointerUp}>
@@ -917,6 +940,7 @@ function FlashcardsView(props: {
         <p className="controls flash-nav">
           <button className="touch" disabled={session.pos === 0} onClick={goPrev}>← 前へ</button>
           <button className="touch" disabled={session.pos + 1 >= session.ids.length} onClick={goNext}>次へ →</button>
+          {props.onSuspend && <button onClick={props.onSuspend}>中断する</button>}
           <button onClick={() => setSession(null)}>セッションを終了</button>
         </p>
         {session.flipped && (
@@ -925,7 +949,7 @@ function FlashcardsView(props: {
               {card.lessonId && <button onClick={() => props.onOpenLesson(card.lessonId!)}>教材で確認</button>}
               {card.questionIds.slice(0, 2).map((qid) => <button key={qid} onClick={() => props.onPracticeQuestion(qid)}>関連問題を解く</button>)}
             </p>
-            {card.detail && <details><summary>補足</summary><p><TermText text={card.detail} onOpenCard={props.onOpenCard} prefer={card.mode} excludeId={card.id} /></p></details>}
+            {card.detail && <details><summary>補足</summary><p>{card.detail}</p></details>}
             <p className="muted small">出典：{card.sources.map((s) => s.title).join('、')}／最終検証 {card.verifiedAt}</p>
           </div>
         )}
@@ -934,8 +958,7 @@ function FlashcardsView(props: {
   );
 }
 
-function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenCard }: { state: AppState; mode: AppMode; questions: Question[]; syllabus: SyllabusNode[]; upd: (fn: (s: AppState) => AppState) => void; onOpenLesson: (id: string) => void; onOpenCard: (id: string) => void }) {
-  const examModeValue: Mode = mode === 'passport' ? 'passport' : 'g'; // 模試は試験対策モード（G検定／生成AIパスポート）でのみ開かれる
+function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson }: { state: AppState; mode: Mode; questions: Question[]; syllabus: SyllabusNode[]; upd: (fn: (s: AppState) => AppState) => void; onOpenLesson: (id: string) => void }) {
   const active = state.exams.find((e) => e.status === 'in-progress' && e.mode === mode);
   const fullCount = mode === 'passport' ? 60 : EXAM_FULL_COUNT; // 生成AIパスポートは60問・60分（IBT）、G検定は145問程度
   const [field, setField] = useState(syllabus[2]?.id ?? syllabus[0]?.id ?? '');
@@ -951,7 +974,7 @@ function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenC
     const choicePerms: Record<string, number[]> = {};
     for (const q of picked) choicePerms[q.id] = permutation(q.choices.length, rng);
     const session: ExamSession = {
-      id: `exam-${Date.now()}`, kind, mode: examModeValue, startedAt: new Date().toISOString(), limitSec,
+      id: `exam-${Date.now()}`, kind, mode, startedAt: new Date().toISOString(), limitSec,
       questionIds: picked.map((x) => x.id), answers: {}, flags: [], current: 0, pauses: [], status: 'in-progress', strict: true, choicePerms,
     };
     upd((s) => { s.exams.push(session); return s; });
@@ -979,7 +1002,8 @@ function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenC
         const correct = judge(sel, qq.answer);
         const firstSeen = !s.answers.some((a) => a.questionId === qq.id);
         s.answers.push({ questionId: qq.id, selected: sel, correct, at, seconds: perQ, firstSeen, context: 'exam' });
-        s.review[qq.id] = nextReview(s.review[qq.id], qq.id, correct);
+        // 間違いの記憶ルール：模試では誤答だけを復習へ登録し、正答では復習予定を進めない（recordAnswer と同じ扱い）
+        if (!correct) s.review[qq.id] = nextReview(s.review[qq.id], qq.id, false);
       }
       return s;
     });
@@ -1024,10 +1048,10 @@ function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenC
               <p>正解 {correctCount}／{rqs.length}問（{rqs.length ? Math.round((correctCount / rqs.length) * 100) : 0}%）／一時停止 {lastSubmitted.pauses.length}回{lastSubmitted.strict ? '' : '（一時停止したため本番条件の完全再現ではありません）'}</p>
               <details className="results"><summary>問題ごとの解説（{rqs.length}問）</summary>
                 {rqs.map((x, i) => (
-                  <details key={x.id}><summary>問{i + 1}. {judge(lastSubmitted.answers[x.id] ?? [], x.answer) ? '○' : '×'} <TermText text={x.stem} onOpenCard={onOpenCard} prefer={x.mode} /></summary>
-                    <ul>{x.choices.map((c, ci) => <li key={ci}><b>{String.fromCharCode(65 + ci)}.</b> <TermText text={c} onOpenCard={onOpenCard} prefer={x.mode} />{x.answer.includes(ci) ? '（正答）' : ''}{(lastSubmitted.answers[x.id] ?? []).includes(ci) ? '（あなたの回答）' : ''}<br /><span className="muted small"><TermText text={x.choiceReasons[ci]} onOpenCard={onOpenCard} prefer={x.mode} /></span></li>)}</ul>
-                    <p><TermText text={x.basic} onOpenCard={onOpenCard} prefer={x.mode} /></p><p><TermText text={x.detail} onOpenCard={onOpenCard} prefer={x.mode} /></p>
-                    <LessonVisuals ids={explanationVisualIdsFor(x, 1)} onOpenCard={onOpenCard} prefer={x.mode} />
+                  <details key={x.id}><summary>問{i + 1}. {judge(lastSubmitted.answers[x.id] ?? [], x.answer) ? '○' : '×'} {x.stem}</summary>
+                    <ul>{x.choices.map((c, ci) => <li key={ci}><b>{String.fromCharCode(65 + ci)}.</b> {c}{x.answer.includes(ci) ? '（正答）' : ''}{(lastSubmitted.answers[x.id] ?? []).includes(ci) ? '（あなたの回答）' : ''}<br /><span className="muted small">{x.choiceReasons[ci]}</span></li>)}</ul>
+                    <p>{x.basic}</p><p>{x.detail}</p>
+                    <LessonVisuals ids={explanationVisualIdsFor(x, 1)} />
                     <p><button onClick={() => { const l = publishedLessons.find((les) => les.syllabusId === x.syllabusId && les.mode === x.mode); if (l) onOpenLesson(l.id); }}>教材で復習する</button></p>
                   </details>
                 ))}
@@ -1047,13 +1071,13 @@ function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenC
         {remain === 0 && <p role="alert" className="bad">制限時間に達したため自動提出します。</p>}
         <div className="bar" aria-hidden="true"><i style={{ width: `${(answeredCount / qs.length) * 100}%` }} /></div>
         {cur && <>
-          <fieldset style={{ border: 0, padding: 0, margin: 0 }}><legend><h2 style={{ display: 'inline' }}>問{active.current + 1}. <TermText text={cur.stem} onOpenCard={onOpenCard} prefer={cur.mode} markOnly /></h2></legend>
+          <fieldset style={{ border: 0, padding: 0, margin: 0 }}><legend><h2 style={{ display: 'inline' }}>問{active.current + 1}. {cur.stem}</h2></legend>
             {curPerm.map((origIdx) => {
               const sel = active.answers[cur.id] ?? [];
               return <button key={origIdx} className={`choice touch ${sel.includes(origIdx) ? 'sel' : ''}`} aria-pressed={sel.includes(origIdx)}
                 disabled={paused || remain === 0}
                 onClick={() => upd((s) => { const e = s.exams.find((x) => x.id === active.id)!; const next = cur.type === 'multi' ? (sel.includes(origIdx) ? sel.filter((x) => x !== origIdx) : [...sel, origIdx]) : [origIdx]; if (next.length) e.answers[cur.id] = next; else delete e.answers[cur.id]; return s; })}>
-                <span><TermText text={cur.choices[origIdx]} onOpenCard={onOpenCard} prefer={cur.mode} markOnly /></span></button>;
+                <span>{cur.choices[origIdx]}</span></button>;
             })}</fieldset>
         </>}
         <p>
@@ -1074,51 +1098,43 @@ function ExamView({ state, mode, questions, syllabus, upd, onOpenLesson, onOpenC
   );
 }
 
-function ExerciseCard({ exercise: ex, checked, upd, inline, onOpenCard }: {
-  exercise: Exercise; checked: number[]; upd: (fn: (s: AppState) => AppState) => void; inline?: boolean; onOpenCard: (id: string) => void;
-}) {
-  const title = inline ? `実践演習：${ex.title}` : ex.title;
-  const tt = (text: string) => <TermText text={text} onOpenCard={onOpenCard} prefer={ex.mode} />;
-  return (
-    <details className="card ex">
-      <summary><b>{title}</b><span className="muted">達成 {checked.length}／{ex.rubric.length}</span></summary>
-      <p>{tt(ex.background)}</p><p><b>到達目標：</b>{tt(ex.goal)}</p>
-      <p><b>制約：</b>{tt(ex.constraints.join('／'))}</p>
-      <h3>実施手順</h3><ol>{ex.steps.map((s) => <li key={s}>{tt(s)}</li>)}</ol>
-      <h3>評価ルーブリック（自己評価：自動採点ではありません）</h3>
-      {ex.rubric.map((r, i) => <p key={r}><label><input type="checkbox" checked={checked.includes(i)} onChange={() => upd((s) => { const cur = s.exerciseChecks[ex.id] ?? []; s.exerciseChecks[ex.id] = cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i]; return s; })} /> {tt(r)}</label></p>)}
-      <p><b>模範的な考え方：</b>{tt(ex.modelThinking)}</p>
-      <p><b>失敗例：</b>{tt(ex.failureExample)}</p>
-      <p><b>改善例：</b>{tt(ex.improvementExample)}</p>
-      <p className="muted small">参考：{ex.sources.map((s) => s.title).join('、')}</p>
-    </details>
-  );
-}
-
-function LiteracyView({ mode, state, upd, onOpenLesson, onOpenCard, onSyllabus }: { mode: AppMode; state: AppState; upd: (fn: (s: AppState) => AppState) => void; onOpenLesson: (id: string) => void; onOpenCard: (id: string) => void; onSyllabus: () => void }) {
+function LiteracyView({ mode, state, upd, onOpenLesson, onSyllabus }: { mode: Mode; state: AppState; upd: (fn: (s: AppState) => AppState) => void; onOpenLesson: (id: string) => void; onSyllabus: () => void }) {
   const [tab, setTab] = useState<'lessons' | 'exercises' | 'models' | 'news'>('lessons');
-  const exercises = mode === 'all' ? [...EXERCISES, ...Object.values(CHATGPT_EXERCISES_BY_LESSON)] : EXERCISES;
   return (
-    <section><h1>{mode === 'all' ? '全統合（実践演習・モデル比較・ニュース）' : 'AI教養'}</h1>
+    <section><h1>AI教養</h1>
       <div role="group" aria-label="AI教養の表示切替" className="seg tabs">
         {([['lessons', '教材'], ['exercises', '実践演習'], ['models', 'モデル比較'], ['news', 'ニュース']] as const).map(([id, label]) => (
           <button key={id} className={tab === id ? 'primary' : ''} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>
         ))}
       </div>
-      {tab === 'lessons' && <LessonsView mode={mode} state={state} onOpen={onOpenLesson} upd={upd} onSyllabus={onSyllabus} onOpenCard={onOpenCard} />}
-      {tab === 'exercises' && <div className="stack-list">{exercises.map((exercise) =>
-        <ExerciseCard key={exercise.id} exercise={exercise} checked={state.exerciseChecks[exercise.id] ?? []} upd={upd} onOpenCard={onOpenCard} />
-      )}</div>}
+      {tab === 'lessons' && <LessonsView mode={mode} state={state} onOpen={onOpenLesson} upd={upd} onSyllabus={onSyllabus} />}
+      {tab === 'exercises' && <div className="stack-list">{EXERCISES.map((ex) => {
+        const checked = state.exerciseChecks[ex.id] ?? [];
+        return (
+          <details key={ex.id} className="card ex">
+            <summary><b>{ex.title}</b><span className="muted">達成 {checked.length}／{ex.rubric.length}</span></summary>
+            <p>{ex.background}</p><p><b>到達目標：</b>{ex.goal}</p>
+            <p><b>制約：</b>{ex.constraints.join('／')}</p>
+            <h3>実施手順</h3><ol>{ex.steps.map((s) => <li key={s}>{s}</li>)}</ol>
+            <h3>評価ルーブリック（自己評価：自動採点ではありません）</h3>
+            {ex.rubric.map((r, i) => <p key={r}><label><input type="checkbox" checked={checked.includes(i)} onChange={() => upd((s) => { const cur = s.exerciseChecks[ex.id] ?? []; s.exerciseChecks[ex.id] = cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i]; return s; })} /> {r}</label></p>)}
+            <p><b>模範的な考え方：</b>{ex.modelThinking}</p>
+            <p><b>失敗例：</b>{ex.failureExample}</p>
+            <p><b>改善例：</b>{ex.improvementExample}</p>
+            <p className="muted small">参考：{ex.sources.map((s) => s.title).join('、')}</p>
+          </details>
+        );
+      })}</div>}
       {tab === 'models' && (
         <div>
           <div className="grid models">{MODEL_INFOS.map((m) => (
             <article key={m.id} className="card">
               <h2><a href={m.source.url} target="_blank" rel="noreferrer">{m.name}</a></h2>
               <p className="muted small">{m.vendor}／{m.asOf} 確認</p>
-              <p><b>主なモデル：</b><TermText text={m.lineup} onOpenCard={onOpenCard} prefer="literacy" /></p>
-              <p><b>適した用途：</b><TermText text={m.bestFor} onOpenCard={onOpenCard} prefer="literacy" /></p>
+              <p><b>主なモデル：</b>{m.lineup}</p>
+              <p><b>適した用途：</b>{m.bestFor}</p>
               <details><summary>強み・制約・料金・プライバシー</summary>
-                <dl className="kv"><dt>強み</dt><dd><TermText text={m.strengths} onOpenCard={onOpenCard} prefer="literacy" /></dd><dt>制約</dt><dd><TermText text={m.limits} onOpenCard={onOpenCard} prefer="literacy" /></dd><dt>料金</dt><dd><TermText text={m.pricingNote} onOpenCard={onOpenCard} prefer="literacy" /></dd><dt>プライバシー</dt><dd><TermText text={m.privacyNote} onOpenCard={onOpenCard} prefer="literacy" /></dd></dl>
+                <dl className="kv"><dt>強み</dt><dd>{m.strengths}</dd><dt>制約</dt><dd>{m.limits}</dd><dt>料金</dt><dd>{m.pricingNote}</dd><dt>プライバシー</dt><dd>{m.privacyNote}</dd></dl>
               </details>
             </article>
           ))}</div>
@@ -1130,8 +1146,8 @@ function LiteracyView({ mode, state, upd, onOpenLesson, onOpenCard, onSyllabus }
           {NEWS_ITEMS.map((n, i) => (
             <details key={n.id} className="card news" open={i === 0}>
               <summary><span className="muted small">{n.date}／{n.category}{n.importance === 'major' ? <b className="major">超重要</b> : null}</span><b className="nt">{n.title}</b></summary>
-              <p><TermText text={n.summary} onOpenCard={onOpenCard} prefer="literacy" /></p>
-              {n.incorporated && <p><b>学習への取り込み：</b><TermText text={n.incorporated} onOpenCard={onOpenCard} prefer="literacy" /></p>}
+              <p>{n.summary}</p>
+              {n.incorporated && <p><b>学習への取り込み：</b>{n.incorporated}</p>}
               <p className="muted small">出典：<a href={n.source.url} target="_blank" rel="noreferrer">{n.source.title}</a></p>
             </details>
           ))}
@@ -1143,7 +1159,7 @@ function LiteracyView({ mode, state, upd, onOpenLesson, onOpenCard, onSyllabus }
 }
 
 function AnalysisView({ mode, examMode, ready, stats, exams, questions, cardReview, cardsTotal, nav, onPracticeChapter }: {
-  mode: AppMode; examMode: boolean; ready: ReturnType<typeof readiness>; stats: ReturnType<typeof fieldStats>;
+  mode: Mode; examMode: boolean; ready: ReturnType<typeof readiness>; stats: ReturnType<typeof fieldStats>;
   exams: ExamSession[]; questions: Question[]; cardReview: AppState['cardReview']; cardsTotal: number;
   nav: (r: Route) => void; onPracticeChapter: (sid: string) => void;
 }) {
@@ -1181,11 +1197,11 @@ function AnalysisView({ mode, examMode, ready, stats, exams, questions, cardRevi
         <p>学習済み {cstats.studied}／{cstats.total}枚・覚えた {cstats.known}・あいまい {cstats.fuzzy}・覚えていない {cstats.unknown}・期限到来 {cstats.due}枚。単語帳の自己評価は、問題演習の正答率とは別に記録されます。</p>
         <p className="controls"><button onClick={() => nav({ name: 'cards' })}>単語帳を開く</button></p>
       </div>
-      {mode !== 'chatgpt' && <div className="card"><h2>解答時間</h2>
+      <div className="card"><h2>解答時間</h2>
         {(() => { const timed = stats; void timed; return null; })()}
         <p className="muted">時間配分の傾向は模試の結果画面で確認できます。</p>
-      </div>}
-      <div className="card note"><p className="muted">{mode !== 'chatgpt' && ready.note} 記録が少ない段階の指標は不確実性が大きいため、傾向として読んでください。</p></div>
+      </div>
+      <div className="card note"><p className="muted">{ready.note} 記録が少ない段階の指標は不確実性が大きいため、傾向として読んでください。</p></div>
     </section>
   );
 }
@@ -1204,7 +1220,7 @@ function SettingsView({ state, upd, setState }: { state: AppState; upd: (fn: (s:
           <label>文字サイズ <select value={set.fontSize} onChange={(e) => upd((s) => { s.settings.fontSize = e.target.value as 's' | 'm' | 'l'; return s; })}><option value="s">小</option><option value="m">中</option><option value="l">大</option></select></label>{' '}
           <label>表示密度 <select value={set.density} onChange={(e) => upd((s) => { s.settings.density = e.target.value as 'comfortable' | 'compact'; return s; })}><option value="comfortable">標準</option><option value="compact">コンパクト</option></select></label></p>
         <p><label><input type="checkbox" checked={set.reduceMotion} onChange={(e) => upd((s) => { s.settings.reduceMotion = e.target.checked; return s; })} /> アニメーションを抑制する</label></p>
-        <p><label>起動時に最初に開くモード <select value={set.startMode} onChange={(e) => upd((s) => { s.settings.startMode = e.target.value as AppMode; return s; })}>{MODE_BUTTONS.map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}</select></label> <span className="muted small">次にアプリを開いた時から適用されます</span></p>
+        <p><label>起動時に最初に開くモード <select value={set.startMode} onChange={(e) => upd((s) => { s.settings.startMode = e.target.value as Mode; return s; })}><option value="g">G検定取得</option><option value="passport">生成AIパスポート</option><option value="literacy">AI教養</option></select></label> <span className="muted small">次にアプリを開いた時から適用されます</span></p>
         <p><label>1日の学習目標（分） <input type="number" min={5} max={180} value={state.dailyGoalMin} onChange={(e) => { const v = e.target.valueAsNumber; if (Number.isFinite(v)) upd((s) => { s.dailyGoalMin = clampGoal(v); return s; }); }} style={{ width: 80 }} /></label></p>
       </div>
       <div className="card"><h2>教材の更新</h2>
