@@ -1,7 +1,1 @@
-{
-  "contentVersion": "2026.11.24.1",
-  "examInfoVerifiedAt": "2026-11-03",
-  "notes": "用語リンクの表示崩れ（選択肢で用語の前後に余計な空白）を修正し、用語リンクの適用範囲を章一覧・単語帳・教材の図表などへ拡大。単語帳に「英字のみ」絞り込みを追加し、生成AIパスポート公式テキスト索引の英字用語28枚を追加（単語帳は全517枚）。",
-  "publishedAt": "2026-11-24",
-  "syllabusVersion": "G2024#6-"
-}
+{"contentVersion":"2026.11.15","examInfoVerifiedAt":"2026-11-03","notes":"AI教養ニュース5件を追加（G検定2027年第1回の申込開始／Gemini 4 Hydrogen／Claude Managed Agentsセルフホスト版／AlphaGenome 2／Gemini Decisions API）。","publishedAt":"2026-11-14","syllabusVersion":"G2024#6-"}
