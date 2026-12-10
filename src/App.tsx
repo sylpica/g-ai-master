@@ -530,6 +530,8 @@ function PracticeView(props: {
   const [unansweredOnly, setUnansweredOnly] = useState(false);
   const [weakOnly, setWeakOnly] = useState(() => { try { return !reviewMode && sessionStorage.getItem('g-ai:practiceWeak') === '1'; } catch { return false; } });
   const [count, setCount] = useState<'all' | 5 | 10 | 20>('all');
+  const [levels, setLevels] = useState<number[]>([1, 2, 3]);
+  const [orderMode, setOrderMode] = useState<'shuffle' | 'easy' | 'hard'>('shuffle');
   const [shuffleQ, setShuffleQ] = useState(props.prefs.shuffleQuestions);
   const [shuffleC, setShuffleC] = useState(props.prefs.shuffleChoices);
   const [session, setSession] = useState<PracticeSession | null>(() => {
@@ -555,17 +557,42 @@ function PracticeView(props: {
     for (const a of props.answers) last.set(a.questionId, a.correct);
     return new Set([...last.entries()].filter(([, ok]) => !ok).map(([id]) => id));
   }, [props.answers]);
+  // 回答状態の条件は和集合で組み合わせる（複数選択した場合は「いずれかに当てはまる問題」を出す。2026-12-10 追加要件 N8）
+  const anyState = savedOnly || unansweredOnly || weakOnly;
+  const stateMatch = (x: Question) => !anyState
+    || (savedOnly && props.bookmarks.includes(`q:${x.id}`))
+    || (unansweredOnly && !answeredIds.has(x.id))
+    || (weakOnly && wrongIds.has(x.id));
   const pool = useMemo(() => livePool.filter((x) => (field === 'all' || x.syllabusId === field)
     && (!text || [x.id, x.stem, ...x.choices, x.basic, x.detail].some((t) => t.includes(text)))
-    && (!savedOnly || props.bookmarks.includes(`q:${x.id}`))
-    && (!unansweredOnly || !answeredIds.has(x.id))
-    && (!weakOnly || wrongIds.has(x.id))), [livePool, field, text, savedOnly, unansweredOnly, weakOnly, props.bookmarks, answeredIds, wrongIds]);
+    && stateMatch(x)
+    && (reviewMode || levels.includes(x.difficulty))), [livePool, field, text, anyState, savedOnly, unansweredOnly, weakOnly, props.bookmarks, answeredIds, wrongIds, levels, reviewMode]);
+  const countBase = useMemo(() => livePool.filter((x) => (field === 'all' || x.syllabusId === field)
+    && (!text || [x.id, x.stem, ...x.choices, x.basic, x.detail].some((t) => t.includes(text)))), [livePool, field, text]);
+  const stateCounts = useMemo(() => ({
+    saved: countBase.filter((x) => props.bookmarks.includes(`q:${x.id}`)).length,
+    unanswered: countBase.filter((x) => !answeredIds.has(x.id)).length,
+    weak: countBase.filter((x) => wrongIds.has(x.id)).length,
+  }), [countBase, props.bookmarks, answeredIds, wrongIds]);
+  const levelCounts = useMemo(() => {
+    const c: Record<number, number> = { 1: 0, 2: 0, 3: 0 };
+    for (const x of countBase) if (stateMatch(x)) c[x.difficulty]++;
+    return c;
+  }, [countBase, anyState, savedOnly, unansweredOnly, weakOnly, props.bookmarks, answeredIds, wrongIds]);
   const fields = [...new Set(livePool.map((x) => x.syllabusId))];
   const byId = (id: string) => livePool.find((q) => q.id === id) ?? props.questions.find((q) => q.id === id);
 
   const startSession = (reshuffle = false) => {
     const rng = mulberry32(reshuffle ? randomSeed() : randomSeed());
-    const ids = (shuffleQ ? shuffled(pool.map((q) => q.id), rng) : pool.map((q) => q.id)).slice(0, count === 'all' ? undefined : count);
+    // 並び順（N3）：易しい順／難しい順は難易度で並べ替え、同レベル内はシャッフルする
+    let ids: string[];
+    if (!reviewMode && orderMode !== 'shuffle') {
+      const dir = orderMode === 'easy' ? 1 : -1;
+      ids = shuffled(pool.map((q) => q.id), rng).sort((a, b) => dir * ((byId(a)?.difficulty ?? 2) - (byId(b)?.difficulty ?? 2)));
+    } else {
+      ids = shuffleQ ? shuffled(pool.map((q) => q.id), rng) : pool.map((q) => q.id);
+    }
+    ids = ids.slice(0, count === 'all' ? undefined : count);
     const perms: Record<string, number[]> = {};
     for (const id of ids) { const q = byId(id)!; perms[id] = shuffleC ? permutation(q.choices.length, rng) : q.choices.map((_, i) => i); }
     setSession({ ids, perms, pos: 0, answered: {}, shuffleQ, shuffleC, review: reviewMode });
@@ -594,11 +621,21 @@ function PracticeView(props: {
               <option value="all">全分野</option>{fields.map((f) => <option key={f} value={f}>{chapterName(f)}</option>)}</select></label>
               <label>検索 <input type="search" aria-label="問題を検索" value={text} placeholder="用語・キーワード" onChange={(e) => setText(e.target.value)} /></label></p>
             <p className="controls">
-              <label><input type="checkbox" checked={savedOnly} onChange={(e) => setSavedOnly(e.target.checked)} /> 保存した問題のみ</label>
-              <label><input type="checkbox" checked={unansweredOnly} onChange={(e) => setUnansweredOnly(e.target.checked)} /> 未回答のみ</label>
-              <label><input type="checkbox" checked={weakOnly} onChange={(e) => setWeakOnly(e.target.checked)} /> 直近で間違えた問題</label>
+              <label><input type="checkbox" checked={savedOnly} onChange={(e) => setSavedOnly(e.target.checked)} /> 保存した問題のみ</label><span className="muted small">（{stateCounts.saved}問）</span>
+              <label><input type="checkbox" checked={unansweredOnly} onChange={(e) => setUnansweredOnly(e.target.checked)} /> 未回答のみ</label><span className="muted small">（{stateCounts.unanswered}問）</span>
+              <label><input type="checkbox" checked={weakOnly} onChange={(e) => setWeakOnly(e.target.checked)} /> 直近で間違えた問題</label><span className="muted small">（{stateCounts.weak}問）</span>
               <label>問題数 <select value={String(count)} onChange={(e) => setCount(e.target.value === 'all' ? 'all' : Number(e.target.value) as 5 | 10 | 20)}>
                 <option value="all">全件</option><option value="5">5問</option><option value="10">10問</option><option value="20">20問</option></select></label>
+            </p>
+            {[savedOnly, unansweredOnly, weakOnly].filter(Boolean).length >= 2 && <p className="muted small">回答状態の条件を複数選んだ場合は、いずれかに当てはまる問題が出題されます。</p>}
+            <p className="controls" role="group" aria-label="難易度と並び順">
+              <span>難易度</span>
+              {[1, 2, 3].map((lv) => (
+                <button key={lv} type="button" aria-pressed={levels.includes(lv)} className={levels.includes(lv) ? 'primary' : ''}
+                  onClick={() => setLevels((cur) => cur.includes(lv) ? (cur.length > 1 ? cur.filter((x) => x !== lv) : cur) : [...cur, lv].sort())}>Lv{lv}（{levelCounts[lv]}問）</button>
+              ))}
+              <label>並び順 <select value={orderMode} onChange={(e) => setOrderMode(e.target.value as 'shuffle' | 'easy' | 'hard')}>
+                <option value="shuffle">シャッフル</option><option value="easy">易しい順</option><option value="hard">難しい順</option></select></label>
             </p>
           </>}
           <p className="controls">

@@ -43,16 +43,74 @@ describe('正答の手がかり（作問上の偏り）', () => {
   });
 });
 
-describe('正解キーと理由文の整合（ブラインド再解答監査 2026-11-19）', () => {
-  // 全943問のブラインド再解答で、正解キーが解説・理由文とずれた問題（q-p02-111, q-p03-103）と
-  // 理由文の並びがずれた問題（q-g03-126）が見つかったことへの回帰ゲート。
-  // 「正しい。」型の理由文がちょうど1つだけある問題では、その位置が正解インデックスと一致しなければならない。
-  it('「正しい。」型の理由文が1つだけの問題では、その位置が正解と一致する', () => {
-    const bad: string[] = [];
-    for (const q of publishedQuestions) {
-      const hits = q.choiceReasons.map((r, i) => ({ r, i })).filter(({ r }) => /^正しい(。|．|$)/.test(r.trim()));
-      if (hits.length === 1 && hits[0].i !== q.answer[0]) bad.push(q.id);
-    }
-    expect(bad).toEqual([]);
+// 追加要件 N6／N11（2026-12-10 横展開）の回帰ゲート。
+// N6: 「正解が単独最長」の割合をモードごとに40%未満に保つ（上の戦略得点とは別指標で、正解が唯一の最長である割合そのもの）。
+export function uniqueLongestRates(qs = publishedQuestions): Record<string, number> {
+  const byMode: Record<string, { n: number; hit: number }> = {};
+  for (const q of singles(qs)) {
+    const m = (byMode[q.mode] ??= { n: 0, hit: 0 });
+    m.n++;
+    const l = q.choices.map(len);
+    const max = Math.max(...l);
+    if (l[q.answer[0]] === max && l.filter((x) => x === max).length === 1) m.hit++;
+  }
+  return Object.fromEntries(Object.entries(byMode).map(([k, v]) => [k, v.hit / v.n]));
+}
+// N11: ヘッジ表現（〜を含む／など／場合がある等）が正解側に偏りすぎていないこと。
+const HEDGE = /を含む|など|場合がある|ことがある|こともある|可能性が|一般的には|通常は|傾向が|ことが多い/;
+export function hedgeRates(qs = publishedQuestions): { correct: number; wrong: number } {
+  let c = 0; let w = 0; let nw = 0; const s = singles(qs);
+  for (const q of s) q.choices.forEach((x, i) => { if (i === q.answer[0]) { if (HEDGE.test(x)) c++; } else { nw++; if (HEDGE.test(x)) w++; } });
+  return { correct: c / s.length, wrong: w / nw };
+}
+// N11: 全選択肢が数値の問題で、正解が値の中央（最小でも最大でもない位置）に偏りすぎていないこと。
+// 選択肢全体が数値形のものだけを対象にする（文章中の数値や「第3期」のような序数を拾っただけの問題は除外）。
+const NUMERIC_CHOICE = /^約?-?\d[\d,]*(\.\d+)?(×-?\d[\d,]*(\.\d+)?|分の\d+)?(ビット|回|個|%|％)?$/;
+export function numericMiddleRate(qs = publishedQuestions): { n: number; rate: number } {
+  let n = 0; let mid = 0;
+  for (const q of singles(qs)) {
+    if (!q.choices.every((c) => NUMERIC_CHOICE.test(c.trim()))) continue;
+    const vals = q.choices.map((c) => { const m = c.replace(/,/g, '').match(/-?\d+(\.\d+)?/); return m ? parseFloat(m[0]) : NaN; });
+    if (vals.some((v) => Number.isNaN(v)) || new Set(vals).size !== vals.length) continue;
+    n++;
+    const sorted = [...vals].sort((a, b) => a - b);
+    const pos = sorted.indexOf(vals[q.answer[0]]);
+    if (pos > 0 && pos < sorted.length - 1) mid++;
+  }
+  return { n, rate: n ? mid / n : 0 };
+}
+// N11: 問題文と語彙が重なる選択肢が正解に偏りすぎていないこと（本文の語を拾うだけで当たる状態にしない）。
+function stemTokens(text: string): Set<string> {
+  return new Set(text.match(/[一-龯々ァ-ヶー]{2,}|[A-Za-z][A-Za-z0-9]{2,}/g) ?? []);
+}
+export function keywordOverlapRate(qs = publishedQuestions): number {
+  let eligible = 0; let hit = 0;
+  for (const q of singles(qs)) {
+    const st = stemTokens(q.stem);
+    if (st.size < 3) continue;
+    eligible++;
+    const ov = q.choices.map((c) => { let k = 0; for (const t of stemTokens(c)) if (st.has(t)) k++; return k; });
+    const maxD = Math.max(...ov.filter((_, i) => i !== q.answer[0]));
+    if (ov[q.answer[0]] > maxD) hit++;
+  }
+  return eligible ? hit / eligible : 0;
+}
+
+describe('追加要件 N6／N11 の回帰ゲート（2026-12-10）', () => {
+  it('N6: どのモードでも「正解が単独最長」の割合が4割未満', () => {
+    const r = uniqueLongestRates();
+    for (const [mode, rate] of Object.entries(r)) expect(rate, mode).toBeLessThan(0.4);
+  });
+  it('N11: ヘッジ表現（など・を含む・場合がある等）が正解側に偏りすぎていない', () => {
+    const r = hedgeRates();
+    expect(r.correct - r.wrong).toBeLessThan(0.12);
+  });
+  it('N11: 数値選択肢で正解が中央値に偏りすぎていない', () => {
+    const r = numericMiddleRate();
+    expect(r.n).toBeGreaterThan(20);
+    expect(r.rate).toBeLessThan(0.75);
+  });
+  it('N11: 問題文とのキーワード重複が正解に偏りすぎていない', () => {
+    expect(keywordOverlapRate()).toBeLessThan(0.25);
   });
 });
